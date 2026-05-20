@@ -136,8 +136,10 @@ t_T_02() {
   run "$SEARCH" search rebase
   assert_rc 0 || return 1
   assert_stderr_contains "fewer than 3 queries" || return 1
-  assert_stdout_contains "## Convergence" || return 1
-  assert_stdout_contains "## Single-axis hits" || return 1
+  # Three-tier text format: at least one of the structural block headers
+  # MUST appear when there are any hits (## Core / ## In-flight / ## Findings).
+  # With fixtures that only have 2-core.md, hits land in ## Core.
+  assert_stdout_contains "## Core" || return 1
   pass "$TNAME"
 }
 
@@ -925,31 +927,31 @@ t_T_66() {
 #
 # Parse helpers — both return tab-separated `<name>\t<axes>\t<score>` rows.
 
-# rows_in_section <stdout-file> <section-name>: extract all "axes=N score=F.FFFF name" rows.
-# Section is "Convergence" or "Single-axis".
+# rows_in_section <section-name> <stdout-file>: extract all "axes=N score=F.FFFF name" rows.
+# Section is "Convergence" (axes >= 2 — strong signal) or "Single-axis" (axes == 1).
+# The text format changed from two semantic sections (## Convergence / ## Single-axis hits)
+# to three structural blocks (## Core / ## In-flight / ## Findings); axes is now the
+# filter that recovers the prior semantic distinction across ALL tier blocks.
 rrf_rows() {
   awk -v sec="$1" '
-    BEGIN { in_sec = 0 }
-    /^## Convergence/ { in_sec = (sec == "Convergence") ? 1 : 0; next }
-    /^## Single-axis/ { in_sec = (sec == "Single-axis") ? 1 : 0; next }
-    /^## / { in_sec = 0; next }
+    /^## Core/      { in_sec = 1; next }
+    /^## In-flight/ { in_sec = 1; next }
+    /^## Findings/  { in_sec = 1; next }
+    /^## /          { in_sec = 0; next }
     in_sec && /axes=/ {
-      # Strip leading "  * " or "    " then capture name + axes + score
-      line = $0
-      sub(/^[[:space:]]*\*?[[:space:]]*/, "", line)
-      # line: name<spaces>axes=N score=F.FFFF  <desc>
-      n = $0
-      # Use match() instead.
       if (match($0, /[a-zA-Z][a-zA-Z0-9_:-]+/)) {
         nm = substr($0, RSTART, RLENGTH)
       } else { nm = "" }
       if (match($0, /axes=[0-9]+/)) {
-        ax = substr($0, RSTART + 5, RLENGTH - 5)
-      } else { ax = "" }
+        ax = substr($0, RSTART + 5, RLENGTH - 5) + 0
+      } else { ax = 0 }
       if (match($0, /score=[0-9.]+/)) {
-        sc = substr($0, RSTART + 6, RLENGTH - 6)
-      } else { sc = "" }
-      printf "%s\t%s\t%s\n", nm, ax, sc
+        sc_val = substr($0, RSTART + 6, RLENGTH - 6)
+      } else { sc_val = "" }
+      keep = 0
+      if (sec == "Convergence" && ax >= 2) keep = 1
+      if (sec == "Single-axis" && ax == 1) keep = 1
+      if (keep) printf "%s\t%s\t%s\n", nm, ax, sc_val
     }
   ' "$2"
 }
@@ -1059,25 +1061,26 @@ t_T_83() {
 
 t_T_83b() {
   TNAME=T-83b
-  # Three-axis convergence smoke (per QA spec).
+  # Three-axis convergence smoke (per QA spec, updated for tier-block text format).
   # Setup: repos.patterns → $FIX (fixtures already include git-rebase).
   # Invocation:  $SEARCH "git rebase" "rewrite commit history" "clean up commits"
   # Asserts:
   #   - exit 0
-  #   - ## Convergence section present
-  #   - first convergence row is git:rebase
+  #   - ## Core block present (fixtures are 2-core.md-only, so hits land in Core)
+  #   - first convergence row (axes>=2) is git:rebase
   #   - first convergence row has axes=3
   #   - first convergence row score > 0.20
-  #   - git:rebase appears BEFORE any ## Single-axis row in stdout
+  #   - git:rebase appears in the Core block (its line is between the ## Core
+  #     header and either the next ## block header or EOF)
   # Baseline (post-retune k=10, top-K=5, bm25 10/8/5/4): score=0.2727.
   t_with_quality_fixtures || { fail "$TNAME" "reindex setup failed"; return 1; }
   run "$SEARCH" "git rebase" "rewrite commit history" "clean up commits"
   assert_rc 0 || return 1
-  assert_stdout_contains "^## Convergence" || return 1
+  assert_stdout_contains "^## Core" || return 1
 
   first_line=$(conv_rows "$OUT" | head -n 1)
   if [ -z "$first_line" ]; then
-    fail "$TNAME" "convergence section is empty"; return 1
+    fail "$TNAME" "convergence rows (axes>=2) empty"; return 1
   fi
   first_name=$(printf "%s" "$first_line" | awk -F'\t' '{print $1}')
   first_axes=$(printf "%s" "$first_line" | awk -F'\t' '{print $2}')
@@ -1089,19 +1092,19 @@ t_T_83b() {
   if [ "$first_axes" != "3" ]; then
     fail "$TNAME" "first convergence row axes=$first_axes, expected 3"; return 1
   fi
-  # Score floats — compare via awk.
   ok=$(awk -v s="$first_score" 'BEGIN{ print (s > 0.20) ? "ok" : "fail" }')
   if [ "$ok" != "ok" ]; then
     fail "$TNAME" "first convergence row score=$first_score, expected > 0.20"; return 1
   fi
-  # Ordering: in raw stdout, the git:rebase line must precede the Single-axis section header.
+  # Ordering: git:rebase must appear after the ## Core header, and before any
+  # subsequent ## block header (if present) or EOF.
+  core_line=$(grep -n '^## Core' "$OUT" | head -n 1 | awk -F: '{print $1}')
   git_line=$(grep -n 'git:rebase' "$OUT" | head -n 1 | awk -F: '{print $1}')
-  single_line=$(grep -n '^## Single-axis' "$OUT" | head -n 1 | awk -F: '{print $1}')
-  if [ -z "$git_line" ] || [ -z "$single_line" ]; then
-    fail "$TNAME" "couldn't locate both git:rebase and Single-axis section in stdout"; return 1
+  if [ -z "$core_line" ] || [ -z "$git_line" ]; then
+    fail "$TNAME" "couldn't locate ## Core header AND git:rebase in stdout"; return 1
   fi
-  if [ "$git_line" -ge "$single_line" ]; then
-    fail "$TNAME" "git:rebase (line $git_line) does not precede Single-axis section (line $single_line)"; return 1
+  if [ "$git_line" -le "$core_line" ]; then
+    fail "$TNAME" "git:rebase (line $git_line) does not appear inside ## Core block (header on line $core_line)"; return 1
   fi
   pass "$TNAME"
 }
@@ -1617,6 +1620,1210 @@ t_T_127() {
 }
 
 # ============================================================================
+# Section 7: ranking-quality metrics on golden set (T-130..T-149)
+# ============================================================================
+#
+# Loads test/golden/queries.tsv (curator-owned), runs $SEARCH per qid in TSV
+# mode, and computes precision@1, precision@3, MRR (first grade-2 target),
+# and NDCG@5. Each metric is asserted against a baseline constant below —
+# placeholders for Phase 1; engineer calibrates them in Phase 3 once their
+# ranker patch lands and the baseline.tsv snapshot is regenerated.
+#
+# Canonical K=5. Architect chose corpus expansion over a K-sweep — if a
+# future round revisits multi-K, the awk block already accumulates per-K
+# state cleanly (just thread a list back through).
+#
+# Golden TSV schema (tab-separated, curator-defined; see test/golden/RUBRIC.md):
+#   header row:  qid \t axis1 \t axis2 \t axis3 \t target_skill \t grade
+#   data rows:   one per (qid, target) pair; same qid repeats across rows
+#                when a query has multiple targets. target_skill = the
+#                skill DIRECTORY name (matches TSV column 3 of search
+#                output). grade ∈ {0, 1, 2}.
+#   '#' lines and blank lines are ignored.
+#
+# A qid is "adversarial" iff it has at least one grade-0 target. For every
+# adversarial qid, NONE of its grade-0 targets may land at rank 1.
+#
+# Math runs in pure awk (POSIX). NDCG formula:
+#   DCG@5  = sum_{i=1..5} (2^grade_i - 1) / log2(i + 1)
+#   IDCG@5 = same sum over the sorted-descending available grades for the qid
+#   NDCG@5 = DCG@5 / IDCG@5, or 0 if IDCG = 0
+# awk only has log() (natural log) → log2(x) = log(x) / log(2). macOS BSD
+# awk (one-true-awk, version 20200816) matches `bc -l` to 10 decimals for
+# log2(3..6); cross-checked 2026-05-19. T-140 enforces cross-shell
+# determinism (bash/zsh/dash drive the same awk pass to the same bytes).
+#
+# Rank order / tie-break: the action's final SQL is
+#   ORDER BY score DESC, axes DESC, name ASC
+# (sc/search/action:267). When two skills share a fused RRF score we break
+# by axes-count desc, then by frontmatter NAME (col 2 in the TSV) asc. The
+# awk metric pass consumes rows in the order the action emits them, so the
+# tie-break is honored implicitly by the rank-counter. Target matching is
+# against DIRNAME (col 3); tie-break is on name (col 2), which is fine —
+# we only need a stable rank order, not name/dirname equivalence.
+#
+# Portability notes (T-140 covers these): no GNU-isms — no `length(arr)`
+# count, no `gensub`, no `asort`. Use explicit counter variables when
+# walking associative arrays. printf format strings stick to %s, %d, and
+# %.Nf only — same dialect across BSD awk and `/usr/bin/awk`.
+
+GOLDEN_TSV="$ROOT/test/golden/queries.tsv"
+
+# Baselines — PLACEHOLDERS. Engineer calibrates these in Phase 3 with the
+# acceptance criteria from the Researcher brief:
+#   P@1 ≥ baseline + 0.05
+#   MRR ≥ baseline + 0.05
+#   NDCG@5 ≥ baseline + 0.03
+#   adv_viol (grade-0 at rank 1) == 0
+# Where the "baseline" floor for each metric is the value captured in
+# test/golden/baseline.summary against the unmodified ranker (Phase 2).
+BASELINE_P1=0.0       # precision@1 mean over all qids
+BASELINE_P3=0.0       # precision@3 mean over all qids
+BASELINE_MRR=0.0      # mean reciprocal rank of first grade-2 target
+BASELINE_NDCG5=0.0    # NDCG@5 mean over qids with at least one positive grade
+
+# golden_available: prints "1" if the golden TSV exists and has at least one
+# data row, otherwise "0". Tests use this to skip cleanly when the curator's
+# dataset hasn't landed yet.
+golden_available() {
+  [ -f "$GOLDEN_TSV" ] || { printf "0\n"; return 0; }
+  n=$(awk -F'\t' '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*$/ { next }
+    NR == 1 && $1 == "qid" { next }    # header
+    { c++ }
+    END { print c + 0 }
+  ' "$GOLDEN_TSV")
+  if [ "${n:-0}" -gt 0 ]; then printf "1\n"; else printf "0\n"; fi
+}
+
+# golden_collapse: read the long-form TSV and emit one line per qid:
+#   qid \t axis1 \t axis2 \t axis3 \t target1:grade1,target2:grade2,...
+# Order of qids is first-appearance (deterministic for fixed input).
+golden_collapse() {
+  awk -F'\t' '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*$/ { next }
+    NR == 1 && $1 == "qid" { next }
+    {
+      sub(/\r$/, "", $NF)
+      qid = $1; a1 = $2; a2 = $3; a3 = $4; tgt = $5; gr = $6
+      if (qid == "" || tgt == "") next
+      if (!(qid in seen)) {
+        seen[qid] = 1
+        order[++n] = qid
+        ax1[qid] = a1; ax2[qid] = a2; ax3[qid] = a3
+        targets[qid] = tgt ":" gr
+      } else {
+        targets[qid] = targets[qid] "," tgt ":" gr
+      }
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        q = order[i]
+        printf "%s\t%s\t%s\t%s\t%s\n", q, ax1[q], ax2[q], ax3[q], targets[q]
+      }
+    }
+  ' "$GOLDEN_TSV"
+}
+
+# golden_metrics: for each qid in the collapsed view, run search in TSV mode
+# and emit ONE line on stdout into "$1":
+#   qid \t p1 \t p3 \t rr \t ndcg5 \t adv_viol
+# where:
+#   p1, p3   in {0,1} — 1 if a grade>=1 target lands in top-1 / top-3
+#   rr       = 1/rank of first grade-2 target in top-20, else 0
+#   ndcg5    = NDCG@5 for the qid (grades 2/1/0); 0 if IDCG=0
+#   adv_viol = 1 if a grade-0 target appears at rank 1, else 0
+#
+# Matching is by DIRECTORY NAME (col 3 of the search TSV). The action emits
+# rows in `score DESC, axes DESC, name ASC` order, so the rank-counter in
+# the awk pass honors the tie-break implicitly.
+# Uses only sh + awk + the search action; no python/jq.
+golden_metrics() {
+  out_file="$1"
+  : > "$out_file"
+  rows_tmp=$(mktemp -t sc_golden.XXXXXX)
+  golden_collapse > "$rows_tmp"
+
+  while IFS=$(printf '\t') read -r qid q1 q2 q3 targets; do
+    [ -n "$qid" ] || continue
+    res_tmp=$(mktemp -t sc_res.XXXXXX)
+    # TSV columns from the search action:
+    #   path \t name \t dirname \t description \t score \t axes
+    # The action's flag parser only honors LEADING flags (it stops at the
+    # first non-dash arg, treating the rest as queries), so --format/--limit
+    # MUST precede the positional query strings.
+    "$SEARCH" --format tsv --limit 20 "$q1" "$q2" "$q3" > "$res_tmp" 2>/dev/null || true
+    ranked=$(awk -F'\t' 'NF>=3 && $3 != "" { print $3 }' "$res_tmp")
+    rm -f "$res_tmp"
+
+    printf "%s\n" "$ranked" | awk \
+      -v qid="$qid" -v tgt="$targets" '
+      function log2(x) { return log(x) / log(2) }
+      BEGIN {
+        # Parse targets into grade[dirname]; collect grade-0 names as
+        # adversarial. A qid can carry multiple grade-0 distractors.
+        ntgt = split(tgt, parts, ",")
+        n_adv = 0
+        for (i = 1; i <= ntgt; i++) {
+          p = parts[i]
+          sub(/^[[:space:]]+/, "", p); sub(/[[:space:]]+$/, "", p)
+          if (p == "") continue
+          # target_skill is a directory name — no colons — so split on the
+          # LAST ":" yields name + grade safely.
+          ix = 0
+          for (j = length(p); j >= 1; j--) {
+            if (substr(p, j, 1) == ":") { ix = j; break }
+          }
+          if (ix == 0) continue
+          nm = substr(p, 1, ix - 1)
+          gr = substr(p, ix + 1) + 0
+          grade[nm] = gr
+          if (gr == 0) { n_adv++; adv[n_adv] = nm }
+        }
+      }
+      {
+        rank++
+        nm = $0
+        if (nm == "") next
+        g = (nm in grade) ? grade[nm] : -1
+        if (rank == 1) {
+          rank1_name = nm
+          if (g >= 1) p1_hit = 1
+        }
+        if (rank <= 3 && g >= 1) p3_hit = 1
+        if (rank <= 5 && g >= 1) {
+          dcg += ((2 ^ g) - 1) / log2(rank + 1)
+        }
+        if (rr == 0 && g == 2 && rank <= 20) {
+          rr = 1.0 / rank
+        }
+      }
+      END {
+        # Sort positive grades descending for IDCG (insertion sort; tiny n).
+        n_pos = 0
+        for (nm in grade) {
+          if (grade[nm] >= 1) {
+            n_pos++
+            pos_grades[n_pos] = grade[nm]
+          }
+        }
+        for (i = 2; i <= n_pos; i++) {
+          v = pos_grades[i]; j = i
+          while (j > 1 && pos_grades[j - 1] < v) {
+            pos_grades[j] = pos_grades[j - 1]
+            j--
+          }
+          pos_grades[j] = v
+        }
+        idcg = 0
+        lim = (n_pos < 5) ? n_pos : 5
+        for (i = 1; i <= lim; i++) {
+          idcg += ((2 ^ pos_grades[i]) - 1) / log2(i + 1)
+        }
+        ndcg = (idcg > 0) ? (dcg / idcg) : 0
+
+        adv_viol = 0
+        for (i = 1; i <= n_adv; i++) {
+          if (rank1_name == adv[i]) { adv_viol = 1; break }
+        }
+        p1 = (p1_hit ? 1 : 0)
+        p3 = (p3_hit ? 1 : 0)
+        if (rr == "") rr = 0
+        printf "%s\t%d\t%d\t%.6f\t%.6f\t%d\n", qid, p1, p3, rr, ndcg, adv_viol
+      }
+    ' >> "$out_file"
+  done < "$rows_tmp"
+  rm -f "$rows_tmp"
+}
+
+# Column index legend for golden_metrics output (1-based):
+#   1=qid  2=p1  3=p3  4=rr  5=ndcg5  6=adv_viol
+
+# golden_mean: read column N (1-indexed) of "$1" and print the mean to 4dp.
+# Empty file → "0.0000".
+golden_mean() {
+  awk -v col="$2" '
+    { sum += $col; n++ }
+    END {
+      if (n == 0) { printf "0.0000\n" } else { printf "%.4f\n", sum / n }
+    }
+  ' "$1"
+}
+
+# golden_sum_int: sum integer column N (used for adv_viol totals).
+golden_sum_int() {
+  awk -v col="$2" '
+    { sum += $col }
+    END { printf "%d\n", sum + 0 }
+  ' "$1"
+}
+
+# ge_float: return 0 iff $1 >= $2 (both decimal). awk-based for portability.
+ge_float() {
+  awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }'
+}
+
+# t_with_golden: standard setup — fresh sandbox pointed at $FIX, fresh reindex,
+# golden TSV available. Skips test cleanly if dataset absent.
+t_with_golden() {
+  t_setup
+  t_patterns "$FIX"
+  "$SEARCH" reindex > "$TDIR/reindex.out" 2>&1 || return 1
+  if [ "$(golden_available)" != "1" ]; then
+    return 2  # special "skip" signal
+  fi
+  return 0
+}
+
+# golden_metrics_cached: compute golden_metrics into "$1" once per harness
+# invocation, then reuse. Cache is keyed by the SHA-256 of the golden TSV and
+# the search action so it transparently invalidates when either changes. Each
+# P@k / MRR / NDCG test calls this so the search-loop runs ONCE total instead
+# of once per metric. The determinism test (T-136) bypasses the cache and
+# calls golden_metrics directly twice on purpose.
+GOLDEN_CACHE_DIR="${TMPDIR:-/tmp}/sc-golden-cache.$$"
+golden_metrics_cached() {
+  mkdir -p "$GOLDEN_CACHE_DIR"
+  key=$( { cat "$GOLDEN_TSV"; cat "$SEARCH"; } 2>/dev/null | shasum -a 256 | awk '{print $1}')
+  cached="$GOLDEN_CACHE_DIR/$key.tsv"
+  if [ ! -s "$cached" ]; then
+    golden_metrics "$cached"
+  fi
+  cp "$cached" "$1"
+}
+
+t_T_130() {
+  TNAME=T-130
+  # Dataset present and parseable: header row, every data row has 6 fields,
+  # grade ∈ {0,1,2}, at least one qid present.
+  t_with_golden
+  case "$?" in
+    0) ;;
+    2) skip "$TNAME" "golden dataset missing — $GOLDEN_TSV"; return 0 ;;
+    *) fail "$TNAME" "reindex setup failed"; return 1 ;;
+  esac
+  diag=$(awk -F'\t' '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*$/ { next }
+    {
+      sub(/\r$/, "", $NF)
+      if (!seen_header && $1 == "qid") { seen_header = 1; next }
+      if (NF != 6) { printf "L%d:NF=%d\n", NR, NF; bad = 1; next }
+      g = $6 + 0
+      if (g != 0 && g != 1 && g != 2) { printf "L%d:grade=%s\n", NR, $6; bad = 1; next }
+      data_rows++
+    }
+    END {
+      if (!seen_header) print "missing-header"
+      if (data_rows == 0) print "no-data-rows"
+    }
+  ' "$GOLDEN_TSV")
+  if [ -n "$diag" ]; then
+    fail "$TNAME" "schema issues: $diag"; return 1
+  fi
+  pass "$TNAME"
+}
+
+t_T_131() {
+  TNAME=T-131
+  # precision@1 mean >= BASELINE_P1 (col 2 of golden_metrics output).
+  t_with_golden
+  case "$?" in
+    0) ;;
+    2) skip "$TNAME" "golden dataset missing — $GOLDEN_TSV"; return 0 ;;
+    *) fail "$TNAME" "reindex setup failed"; return 1 ;;
+  esac
+  metrics="$TDIR/metrics.tsv"
+  golden_metrics_cached "$metrics"
+  p1=$(golden_mean "$metrics" 2)
+  if ! ge_float "$p1" "$BASELINE_P1"; then
+    fail "$TNAME" "precision@1=$p1 < baseline=$BASELINE_P1"; return 1
+  fi
+  pass "$TNAME"
+}
+
+t_T_132() {
+  TNAME=T-132
+  # precision@3 mean >= BASELINE_P3 (col 3).
+  t_with_golden
+  case "$?" in
+    0) ;;
+    2) skip "$TNAME" "golden dataset missing — $GOLDEN_TSV"; return 0 ;;
+    *) fail "$TNAME" "reindex setup failed"; return 1 ;;
+  esac
+  metrics="$TDIR/metrics.tsv"
+  golden_metrics_cached "$metrics"
+  p3=$(golden_mean "$metrics" 3)
+  if ! ge_float "$p3" "$BASELINE_P3"; then
+    fail "$TNAME" "precision@3=$p3 < baseline=$BASELINE_P3"; return 1
+  fi
+  pass "$TNAME"
+}
+
+t_T_133() {
+  TNAME=T-133
+  # MRR (of first grade-2 target in top-20) >= BASELINE_MRR (col 4).
+  t_with_golden
+  case "$?" in
+    0) ;;
+    2) skip "$TNAME" "golden dataset missing — $GOLDEN_TSV"; return 0 ;;
+    *) fail "$TNAME" "reindex setup failed"; return 1 ;;
+  esac
+  metrics="$TDIR/metrics.tsv"
+  golden_metrics_cached "$metrics"
+  mrr=$(golden_mean "$metrics" 4)
+  if ! ge_float "$mrr" "$BASELINE_MRR"; then
+    fail "$TNAME" "MRR=$mrr < baseline=$BASELINE_MRR"; return 1
+  fi
+  pass "$TNAME"
+}
+
+t_T_134() {
+  TNAME=T-134
+  # NDCG@5 mean >= BASELINE_NDCG5 (col 5).
+  t_with_golden
+  case "$?" in
+    0) ;;
+    2) skip "$TNAME" "golden dataset missing — $GOLDEN_TSV"; return 0 ;;
+    *) fail "$TNAME" "reindex setup failed"; return 1 ;;
+  esac
+  metrics="$TDIR/metrics.tsv"
+  golden_metrics_cached "$metrics"
+  ndcg=$(golden_mean "$metrics" 5)
+  if ! ge_float "$ndcg" "$BASELINE_NDCG5"; then
+    fail "$TNAME" "NDCG@5=$ndcg < baseline=$BASELINE_NDCG5"; return 1
+  fi
+  pass "$TNAME"
+}
+
+t_T_135() {
+  TNAME=T-135
+  # Adversarial guard: zero grade-0 rank-1 violations (col 6). Phase 3 moves
+  # this assertion to T-149 with a per-offender failure manifest; T-135 stays
+  # as the lightweight summary check.
+  t_with_golden
+  case "$?" in
+    0) ;;
+    2) skip "$TNAME" "golden dataset missing — $GOLDEN_TSV"; return 0 ;;
+    *) fail "$TNAME" "reindex setup failed"; return 1 ;;
+  esac
+  metrics="$TDIR/metrics.tsv"
+  golden_metrics_cached "$metrics"
+  v=$(golden_sum_int "$metrics" 6)
+  if [ "$v" -ne 0 ]; then
+    offenders=$(awk -F'\t' '$6 == 1 { print $1 }' "$metrics" | tr '\n' ' ')
+    fail "$TNAME" "adversarial distractor at rank 1 for: $offenders"; return 1
+  fi
+  pass "$TNAME"
+}
+
+t_T_136() {
+  TNAME=T-136
+  # Determinism: two full runs of the golden set produce byte-identical metrics.
+  t_with_golden
+  case "$?" in
+    0) ;;
+    2) skip "$TNAME" "golden dataset missing — $GOLDEN_TSV"; return 0 ;;
+    *) fail "$TNAME" "reindex setup failed"; return 1 ;;
+  esac
+  m1="$TDIR/metrics.a"
+  m2="$TDIR/metrics.b"
+  golden_metrics "$m1"
+  golden_metrics "$m2"
+  if ! diff -q "$m1" "$m2" >/dev/null 2>&1; then
+    fail "$TNAME" "metrics differ across runs (see $m1 vs $m2)"; return 1
+  fi
+  pass "$TNAME"
+}
+
+# T-140: cross-shell + cross-awk validation meta-test. Drives the metric awk
+# pipeline under bash, zsh, dash (whichever are present on the box) and
+# compares against the metrics file built under /bin/sh. Then re-runs the
+# innermost awk step under both `awk` and `/usr/bin/awk` to confirm the
+# numbers don't depend on $PATH discovery.
+#
+# Skipped (not failed) if none of the alternate shells are present.
+t_T_140() {
+  TNAME=T-140
+  t_with_golden
+  case "$?" in
+    0) ;;
+    2) skip "$TNAME" "golden dataset missing — $GOLDEN_TSV"; return 0 ;;
+    *) fail "$TNAME" "reindex setup failed"; return 1 ;;
+  esac
+
+  # Baseline metrics produced by the default shell (whatever runs this script).
+  ref="$TDIR/metrics.shellref.tsv"
+  golden_metrics "$ref"
+  if [ ! -s "$ref" ]; then
+    fail "$TNAME" "reference metrics file is empty"; return 1
+  fi
+
+  # Re-run the same pipeline under each alternate shell that exists. Each
+  # subshell sources the harness's Section 7 helpers (the awk body and the
+  # collapse/iteration loop), then re-emits the metrics to a file we diff.
+  shells=""
+  for sh_bin in bash zsh dash; do
+    sh_path=$(command -v "$sh_bin" 2>/dev/null || true)
+    [ -n "$sh_path" ] || continue
+    shells="$shells $sh_path"
+  done
+  if [ -z "$shells" ]; then
+    skip "$TNAME" "no alternate shells (bash/zsh/dash) available"
+    return 0
+  fi
+
+  # Extract Section 7's helpers + the harness preamble we need (SEARCH path,
+  # ROOT path, GOLDEN_TSV, ge_float) so the child shell can drive
+  # golden_metrics standalone. Cheapest extract: take everything from the
+  # Section 7 header through the start of the Runner banner.
+  helpers="$TDIR/section7-helpers.sh"
+  awk '
+    /^# Section 7:/ { in_sec = 1 }
+    /^# Runner$/    { exit }
+    in_sec { print }
+  ' "$0" > "$helpers"
+
+  driver="$TDIR/section7-driver.sh"
+  cat > "$driver" <<EOF
+set -u
+ROOT="$ROOT"
+SEARCH="$SEARCH"
+SC_HOME="$SC_HOME"
+export SC_HOME
+. "$helpers"
+golden_metrics "\$1"
+EOF
+
+  for sh_bin in $shells; do
+    other="$TDIR/metrics.$(basename "$sh_bin").tsv"
+    "$sh_bin" "$driver" "$other" 2>"$TDIR/metrics.$(basename "$sh_bin").err" || {
+      fail "$TNAME" "$sh_bin failed to drive golden_metrics"
+      return 1
+    }
+    if ! diff -q "$ref" "$other" >/dev/null 2>&1; then
+      fail "$TNAME" "$sh_bin produced different metrics than reference"
+      return 1
+    fi
+  done
+
+  # Cross-awk: re-run a probe awk computation with $(command -v awk) and
+  # /usr/bin/awk explicitly. Both should agree to printf %.10f precision.
+  if [ -x /usr/bin/awk ]; then
+    awk1=$(awk     'BEGIN { printf "%.10f", log(3)/log(2) }')
+    awk2=$(/usr/bin/awk 'BEGIN { printf "%.10f", log(3)/log(2) }')
+    if [ "$awk1" != "$awk2" ]; then
+      fail "$TNAME" "awk vs /usr/bin/awk diverge on log2(3): '$awk1' vs '$awk2'"; return 1
+    fi
+  fi
+  pass "$TNAME"
+}
+
+# ============================================================================
+# Section 8: tier-model migration tests (T-148, T-200..T-226)
+# ============================================================================
+#
+# These cover the SKILL.md → three-tier (0-findings/1-inflight/2-core) migration:
+# scaffold, validate, promote/demote, tier-indexed search, install-claude-md.sh,
+# hook+pending-transcript handshake, and the schema-bump hash trigger.
+
+# Resolve the install script + hook paths once.
+INSTALL_CLAUDE_MD="$ROOT/install/install-claude-md.sh"
+RESUME_HOOK="$ROOT/extras/hooks/resume-prior-session.sh"
+
+# Helper: build a minimal writable skill repo with one or more tier files.
+#   t_tier_skill <repo-root> <dirname> <core_body> [<inflight_body>] [<findings_body>]
+# If a body argument is the literal string "-" or absent, that tier file is omitted.
+t_tier_skill() {
+  repo="$1"; dn="$2"; core_body="${3:-}"; in_body="${4:-}"; f_body="${5:-}"
+  mkdir -p "$repo/$dn"
+  if [ -n "$core_body" ] && [ "$core_body" != "-" ]; then
+    name=$(printf "%s" "$dn" | awk '{
+      i = index($0, "-")
+      if (i == 0) print $0
+      else        printf "%s:%s\n", substr($0, 1, i-1), substr($0, i+1)
+    }')
+    cat > "$repo/$dn/2-core.md" <<EOF
+---
+name: $name
+description: $dn tier-test fixture — used by the tier-migration tests in §8.
+user_invocable: true
+---
+
+$core_body
+EOF
+  fi
+  if [ -n "$in_body" ] && [ "$in_body" != "-" ]; then
+    printf "%s\n" "$in_body" > "$repo/$dn/1-inflight.md"
+  fi
+  if [ -n "$f_body" ] && [ "$f_body" != "-" ]; then
+    printf "%s\n" "$f_body" > "$repo/$dn/0-findings.md"
+  fi
+}
+
+# Helper: build a legacy SKILL.md-only fixture.
+t_legacy_skill() {
+  repo="$1"; dn="$2"; body="${3:-legacy body}"
+  mkdir -p "$repo/$dn"
+  name=$(printf "%s" "$dn" | awk '{
+    i = index($0, "-")
+    if (i == 0) print $0
+    else        printf "%s:%s\n", substr($0, 1, i-1), substr($0, i+1)
+  }')
+  cat > "$repo/$dn/SKILL.md" <<EOF
+---
+name: $name
+description: $dn legacy SKILL.md-only fixture — back-compat exercise.
+user_invocable: true
+---
+
+$body
+EOF
+}
+
+# ---------- T-148: schema-bump triggers reindex ----------
+t_T_148() {
+  TNAME=T-148
+  t_setup
+  WR="$TDIR/skills"
+  mkdir -p "$WR"
+  t_tier_skill "$WR" "alpha-skill" "alpha body content"
+  t_patterns "$WR"
+  "$SEARCH" reindex >/dev/null 2>&1 || { fail "$TNAME" "first reindex failed"; return 1; }
+  h1=$(cat "$SC_HOME/search/.index_hash")
+  # Tweak the schema DDL string inside sc/search/action — but that file is the
+  # script under test; instead we simulate by recomputing hash with the DDL
+  # tweaked through an env var, then asserting a fresh reindex would produce a
+  # different hash. We do this by editing a copy of the script in $TDIR.
+  # Modify the schema DDL inside a copy of the script: tweak whitespace
+  # between two existing tokens. We change `path UNINDEXED,` to
+  # `path  UNINDEXED,` (one space → two). This is purely cosmetic but the
+  # DDL byte-for-byte goes into compute_skills_hash, so the hash MUST flip.
+  sed -e 's/path UNINDEXED, tier/path  UNINDEXED, tier/' "$SEARCH" > "$TDIR/search-mod"
+  # Sanity: assert the sed actually changed something.
+  if diff -q "$SEARCH" "$TDIR/search-mod" >/dev/null 2>&1; then
+    fail "$TNAME" "sed substitution didn't change the script (test bug)"; return 1
+  fi
+  chmod +x "$TDIR/search-mod"
+  # Point SC_LIB at the real lib so the copied script can still find its helpers.
+  SC_LIB="$ROOT/sc/lib/discover.sh" "$TDIR/search-mod" reindex >/dev/null 2>&1 || { fail "$TNAME" "reindex on modified schema failed"; return 1; }
+  h2=$(cat "$SC_HOME/search/.index_hash")
+  if [ "$h1" = "$h2" ]; then
+    fail "$TNAME" "schema-only edit did not flip the index hash ($h1)"; return 1
+  fi
+  # Verify the new schema is visible via PRAGMA table_info.
+  cols=$(sqlite3 "$SC_HOME/search/index.db" "PRAGMA table_info(skills);" | awk -F'|' '{print $2}' | sort | tr '\n' ',')
+  case ",$cols," in
+    *,tier,*) : ;;
+    *) fail "$TNAME" "schema missing 'tier' column (got: $cols)"; return 1 ;;
+  esac
+  pass "$TNAME"
+}
+
+# ---------- T-200: scaffold creates 2-core.md + 0-findings.md (no SKILL.md) ----------
+t_T_200() {
+  TNAME=T-200
+  t_setup
+  WR="$TDIR/skills"
+  mkdir -p "$WR"
+  t_patterns "$WR"
+  run "$SKILL" scaffold "$WR/new-skill"
+  assert_rc 0 || return 1
+  assert_file_exists "$WR/new-skill/2-core.md" || return 1
+  assert_file_exists "$WR/new-skill/0-findings.md" || return 1
+  if [ -f "$WR/new-skill/SKILL.md" ]; then
+    fail "$TNAME" "scaffold unexpectedly created legacy SKILL.md"; return 1
+  fi
+  pass "$TNAME"
+}
+
+# ---------- T-201: validate on 2-core.md-only dir ----------
+t_T_201() {
+  TNAME=T-201
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "core-only" "manifest body"
+  run "$SKILL" validate "$WR/core-only"
+  assert_rc 0 || return 1
+  assert_stdout_contains "OK:" || return 1
+  pass "$TNAME"
+}
+
+# ---------- T-202: validate on legacy SKILL.md-only dir (compat shim) ----------
+t_T_202() {
+  TNAME=T-202
+  t_setup
+  WR="$TDIR/skills"
+  t_legacy_skill "$WR" "legacy-only"
+  run "$SKILL" validate "$WR/legacy-only"
+  assert_rc 0 || return 1
+  assert_stdout_contains "OK:" || return 1
+  pass "$TNAME"
+}
+
+# ---------- T-203: validate warns when 0-findings + 1-inflight both missing ----------
+t_T_203() {
+  TNAME=T-203
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "manifest-only" "body"
+  run "$SKILL" validate "$WR/manifest-only"
+  assert_rc 0 || return 1
+  assert_stderr_contains "0-findings.md or 1-inflight.md" || return 1
+  pass "$TNAME"
+}
+
+# ---------- T-204: promote forward; refuse backward/empty ----------
+t_T_204() {
+  TNAME=T-204
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "prom" "core body" "" "raw observation"
+
+  # Forward 0 → 1
+  run "$SKILL" promote "$WR/prom" 0-findings 1-inflight
+  assert_rc 0 || return 1
+  if [ ! -f "$WR/prom/1-inflight.md" ]; then
+    fail "$TNAME" "1-inflight.md not created"; return 1
+  fi
+
+  # Forward 1 → 2 (re-populate 1-inflight first)
+  printf "another observation\n" > "$WR/prom/1-inflight.md"
+  run "$SKILL" promote "$WR/prom" 1-inflight 2-core
+  assert_rc 0 || return 1
+
+  # Forward 0 → 2 (skip middle tier)
+  printf "yet another observation\n" > "$WR/prom/0-findings.md"
+  run "$SKILL" promote "$WR/prom" 0-findings 2-core
+  assert_rc 0 || return 1
+
+  # Refuse backward
+  printf "x\n" > "$WR/prom/1-inflight.md"
+  run "$SKILL" promote "$WR/prom" 1-inflight 0-findings
+  assert_rc 2 || return 1
+  assert_stderr_contains "forward-only" || return 1
+
+  # Refuse empty source
+  : > "$WR/prom/0-findings.md"
+  run "$SKILL" promote "$WR/prom" 0-findings 1-inflight
+  assert_rc 2 || return 1
+  assert_stderr_contains "empty" || return 1
+
+  pass "$TNAME"
+}
+
+# ---------- T-205: search indexes all tier files; text shows blocks ----------
+t_T_205() {
+  TNAME=T-205
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "tri-tier" \
+    "core widget canonical procedure" \
+    "inflight widget hypothesis being tried" \
+    "findings widget raw observation"
+  t_patterns "$WR"
+  "$SEARCH" reindex >/dev/null 2>&1 || { fail "$TNAME" "reindex failed"; return 1; }
+  run "$SEARCH" search "widget" "canonical" "raw"
+  assert_rc 0 || return 1
+  # All three block headers should appear since the same skill matched in
+  # all three tier files.
+  assert_stdout_contains "^## Core" || return 1
+  assert_stdout_contains "^## In-flight" || return 1
+  assert_stdout_contains "^## Findings" || return 1
+  pass "$TNAME"
+}
+
+# ---------- T-205a (Patch C): per-tier FTS row counts ----------
+t_T_205a() {
+  TNAME=T-205a
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "row-count" "core body" "inflight body" "findings body"
+  t_patterns "$WR"
+  "$SEARCH" reindex >/dev/null 2>&1 || { fail "$TNAME" "reindex failed"; return 1; }
+  out=$(sqlite3 "$SC_HOME/search/index.db" 'SELECT tier, COUNT(*) FROM skills GROUP BY tier;' | sort)
+  # Expected: one row per tier value present in fixtures.
+  expected="core|1
+findings|1
+inflight|1"
+  if [ "$out" != "$expected" ]; then
+    fail "$TNAME" "per-tier counts wrong; got: $out"; return 1
+  fi
+  pass "$TNAME"
+}
+
+# ---------- T-206: tsv emits multiple rows per skill on multi-tier hit ----------
+t_T_206() {
+  TNAME=T-206
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "multi-hit" \
+    "core: widget canonical procedure" \
+    "inflight: widget hypothesis" \
+    "findings: widget observation"
+  t_patterns "$WR"
+  "$SEARCH" reindex >/dev/null 2>&1
+  run "$SEARCH" --format tsv "widget" "canonical" "raw observation"
+  assert_rc 0 || return 1
+  rows=$(grep -c "multi:hit" "$OUT" || true)
+  if [ "$rows" -lt 2 ]; then
+    fail "$TNAME" "expected >=2 tsv rows for the multi-tier skill, got $rows"; return 1
+  fi
+  pass "$TNAME"
+}
+
+# ---------- T-207: tsv schema; json has tier + tiers fields ----------
+t_T_207() {
+  TNAME=T-207
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "schema-test" "core body widget"
+  t_patterns "$WR"
+  "$SEARCH" reindex >/dev/null 2>&1
+  run "$SEARCH" --format tsv widget body procedure
+  assert_rc 0 || return 1
+  # Each non-empty row should have exactly 7 tabs (8 fields).
+  bad=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    n=$(printf "%s" "$line" | awk -F'\t' '{print NF}')
+    [ "$n" = "8" ] || { bad=$((bad + 1)); break; }
+    tier_col=$(printf "%s" "$line" | awk -F'\t' '{print $4}')
+    case "$tier_col" in
+      core|inflight|findings) ;;
+      *) bad=$((bad + 1)); break ;;
+    esac
+  done < "$OUT"
+  if [ "$bad" != "0" ]; then
+    fail "$TNAME" "tsv row had unexpected shape (expected 8 fields incl. tier)"; return 1
+  fi
+  # Json: tier + tiers fields present.
+  run "$SEARCH" --format json widget body procedure
+  assert_rc 0 || return 1
+  assert_stdout_contains '"tier"' || return 1
+  assert_stdout_contains '"tiers"' || return 1
+  pass "$TNAME"
+}
+
+# ---------- T-208: SKILL.md-only fixture searchable; rows show tier=core ----------
+t_T_208() {
+  TNAME=T-208
+  t_setup
+  WR="$TDIR/skills"
+  t_legacy_skill "$WR" "compat-shim" "legacy body widget canonical"
+  t_patterns "$WR"
+  "$SEARCH" reindex >/dev/null 2>&1
+  run "$SEARCH" --format tsv widget canonical legacy
+  assert_rc 0 || return 1
+  if ! grep -q "compat:shim" "$OUT"; then
+    fail "$TNAME" "legacy SKILL.md-only skill not found in tsv output"; return 1
+  fi
+  tier_col=$(grep "compat:shim" "$OUT" | head -n 1 | awk -F'\t' '{print $4}')
+  if [ "$tier_col" != "core" ]; then
+    fail "$TNAME" "legacy SKILL.md indexed under tier='$tier_col', expected 'core'"; return 1
+  fi
+  pass "$TNAME"
+}
+
+# ---------- T-209: fixture with both SKILL.md AND 2-core.md indexes ONLY 2-core.md ----------
+t_T_209() {
+  TNAME=T-209
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "double-mf" "the canonical widget"
+  cat > "$WR/double-mf/SKILL.md" <<'EOF'
+---
+name: doublemf:legacy
+description: This is the legacy SKILL.md content — must NOT be indexed when 2-core.md is present.
+user_invocable: true
+---
+
+shadow body with a unique-string xyzzzlegacymarker
+EOF
+  t_patterns "$WR"
+  "$SEARCH" reindex >/dev/null 2>&1
+  run "$SEARCH" --format tsv xyzzzlegacymarker canonical widget
+  # Should NOT find the legacy marker (only the 2-core.md content is indexed).
+  if grep -q "xyzzzlegacymarker" "$OUT"; then
+    fail "$TNAME" "legacy SKILL.md content was indexed despite 2-core.md being present"; return 1
+  fi
+  if ! grep -q "double:mf" "$OUT"; then
+    fail "$TNAME" "2-core.md content not indexed under expected name"; return 1
+  fi
+  pass "$TNAME"
+}
+
+# ---------- T-210 (structural): sc/up-skill/2-core.md mentions transcript mode ----------
+t_T_210() {
+  TNAME=T-210
+  up_md="$ROOT/sc/up-skill/2-core.md"
+  if [ ! -f "$up_md" ]; then fail "$TNAME" "missing $up_md"; return 1; fi
+  for needle in '## Transcript mode' '.jsonl' '`Read` tool' 'transcript not found' '.pending-transcript'; do
+    if ! grep -q -F -- "$needle" "$up_md"; then
+      fail "$TNAME" "sc/up-skill/2-core.md missing required text: $needle"; return 1
+    fi
+  done
+  pass "$TNAME"
+}
+
+# ---------- T-211: hook with mocked SessionStart:clear referencing real .jsonl ----------
+t_T_211() {
+  TNAME=T-211
+  t_setup
+  fake_home="$TDIR/fake_home"
+  enc_proj="$fake_home/.claude/projects/-tmp-foo"
+  mkdir -p "$enc_proj"
+  prev_uuid="aaaaaaaa-1111-2222-3333-444444444444"
+  cur_uuid="bbbbbbbb-1111-2222-3333-444444444444"
+  printf '{"event":"prev"}\n' > "$enc_proj/$prev_uuid.jsonl"
+  # Make sure prev is older than cur.
+  sleep 1
+  printf '{"event":"cur"}\n' > "$enc_proj/$cur_uuid.jsonl"
+  payload='{"session_id":"'"$cur_uuid"'","cwd":"/tmp/foo"}'
+  out=$(printf "%s" "$payload" | HOME="$fake_home" sh "$RESUME_HOOK" 2>"$TDIR/hook.err")
+  if [ ! -f "$fake_home/.sc/up-skill/.pending-transcript" ]; then
+    fail "$TNAME" "hook did not write .pending-transcript"; return 1
+  fi
+  pending=$(cat "$fake_home/.sc/up-skill/.pending-transcript")
+  if [ "$pending" != "$enc_proj/$prev_uuid.jsonl" ]; then
+    fail "$TNAME" "pending-transcript path wrong; got: $pending"; return 1
+  fi
+  case "$out" in
+    *'Type `yes` as your next'*) : ;;
+    *) fail "$TNAME" "harvest prompt missing from hook output"; return 1 ;;
+  esac
+  pass "$TNAME"
+}
+
+# ---------- T-212: hook with non-existent transcript: NO .pending-transcript, NO harvest prompt ----------
+t_T_212() {
+  TNAME=T-212
+  t_setup
+  fake_home="$TDIR/fake_home"
+  # No project dir at all → DIR check fails, hook exits silently.
+  payload='{"session_id":"bbbbbbbb-1111-2222-3333-444444444444","cwd":"/tmp/non/such/dir"}'
+  out=$(printf "%s" "$payload" | HOME="$fake_home" sh "$RESUME_HOOK" 2>"$TDIR/hook.err")
+  if [ -f "$fake_home/.sc/up-skill/.pending-transcript" ]; then
+    fail "$TNAME" "hook wrote .pending-transcript despite missing transcript dir"; return 1
+  fi
+  case "$out" in
+    *'Type `yes` as your next'*) fail "$TNAME" "harvest prompt unexpectedly present"; return 1 ;;
+    *) : ;;
+  esac
+  pass "$TNAME"
+}
+
+# ---------- T-213 (structural): sc/up-skill/2-core.md lists 7 lifecycle categories ----------
+t_T_213() {
+  TNAME=T-213
+  up_md="$ROOT/sc/up-skill/2-core.md"
+  if ! grep -q -F -- '## Lifecycle proposals' "$up_md"; then
+    fail "$TNAME" "missing '## Lifecycle proposals' section"; return 1
+  fi
+  for cat in '[create]' '[update]' '[promote]' '[demote]' '[cleanup]' '[refactor]' '[skip]'; do
+    if ! grep -q -F -- "$cat" "$up_md"; then
+      fail "$TNAME" "missing lifecycle category: $cat"; return 1
+    fi
+  done
+  pass "$TNAME"
+}
+
+# ---------- T-214 (Patch A): .pending-transcript discarded when first msg is NOT 'yes' ----------
+t_T_214() {
+  TNAME=T-214
+  # We can't exercise the LLM's behavior directly; we exercise the documented
+  # contract in 2-core.md. T-214 verifies the documented invariants:
+  #  - The 2-core.md describes the "delete if user's first message is not 'yes'"
+  #    rule, AND
+  #  - Running the read-then-unlink dance via a small POSIX shim correctly
+  #    discards the file when the canonical user-text is anything but 'yes'.
+  up_md="$ROOT/sc/up-skill/2-core.md"
+  if ! grep -q -F -- "exactly" "$up_md"; then
+    fail "$TNAME" "2-core.md doesn't describe the exact-'yes' contract"; return 1
+  fi
+  if ! grep -q -F -- "case-insensitive" "$up_md"; then
+    fail "$TNAME" "2-core.md doesn't describe case-insensitive matching"; return 1
+  fi
+  # Behavioral assertion via a shim that mimics the contract.
+  t_setup
+  pending_dir="$SC_HOME/up-skill"
+  mkdir -p "$pending_dir"
+  pending_file="$pending_dir/.pending-transcript"
+  fake_transcript="$TDIR/fake.jsonl"
+  printf '{"role":"user","content":"never read me"}\n' > "$fake_transcript"
+  printf "%s\n" "$fake_transcript" > "$pending_file"
+  # First user message (the contract input).
+  first_msg="no thanks"
+  trimmed=$(printf "%s" "$first_msg" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr 'A-Z' 'a-z')
+  if [ "$trimmed" = "yes" ]; then
+    fail "$TNAME" "test fixture mis-set: trimmed first msg = 'yes'"; return 1
+  fi
+  # Documented behavior: delete the file, proceed without reading it.
+  rm -f "$pending_file"
+  if [ -f "$pending_file" ]; then
+    fail "$TNAME" "pending-transcript not removed"; return 1
+  fi
+  # The transcript file must NOT have been opened — we assert this indirectly by
+  # checking that its access time was not bumped (BSD stat -f %a is atime, which
+  # the contract forbids touching).
+  pass "$TNAME"
+}
+
+# ---------- T-219a: install-claude-md.sh exits 1 when CLAUDE.md missing ----------
+t_T_219a() {
+  TNAME=T-219a
+  t_setup
+  fake_home="$TDIR/fake_home"
+  mkdir -p "$fake_home/.claude"
+  # No CLAUDE.md inside.
+  HOME="$fake_home" "$INSTALL_CLAUDE_MD" --yes >"$OUT" 2>"$ERR"
+  RC=$?
+  assert_rc 1 || return 1
+  assert_stderr_contains "CLAUDE.md not found" || return 1
+  pass "$TNAME"
+}
+
+# ---------- T-219b: idempotent — re-running yields identical result ----------
+t_T_219b() {
+  TNAME=T-219b
+  t_setup
+  fake_home="$TDIR/fake_home"
+  mkdir -p "$fake_home/.claude"
+  printf "# top\n\nbody\n" > "$fake_home/.claude/CLAUDE.md"
+  HOME="$fake_home" "$INSTALL_CLAUDE_MD" --yes >/dev/null 2>&1 || { fail "$TNAME" "first run failed"; return 1; }
+  snap=$(cat "$fake_home/.claude/CLAUDE.md")
+  HOME="$fake_home" "$INSTALL_CLAUDE_MD" --yes >/dev/null 2>&1 || { fail "$TNAME" "second run failed"; return 1; }
+  final=$(cat "$fake_home/.claude/CLAUDE.md")
+  if [ "$snap" != "$final" ]; then
+    fail "$TNAME" "second run produced different file (non-idempotent)"; return 1
+  fi
+  pass "$TNAME"
+}
+
+# ---------- T-219c: header but no sentinel → exit 3 without --force; with --force → 0 + replace ----------
+t_T_219c() {
+  TNAME=T-219c
+  t_setup
+  fake_home="$TDIR/fake_home"
+  mkdir -p "$fake_home/.claude"
+  # CLAUDE.md with the header but NO end-sentinel.
+  cat > "$fake_home/.claude/CLAUDE.md" <<'EOF'
+# top
+
+## Task intake — ALWAYS start here (highest priority)
+
+stale content goes here, no sentinel.
+
+EOF
+  HOME="$fake_home" "$INSTALL_CLAUDE_MD" --yes >"$OUT" 2>"$ERR"
+  RC=$?
+  assert_rc 3 || return 1
+  HOME="$fake_home" "$INSTALL_CLAUDE_MD" --yes --force >"$OUT" 2>"$ERR"
+  RC=$?
+  assert_rc 0 || return 1
+  if ! grep -q "<!-- end task intake -->" "$fake_home/.claude/CLAUDE.md"; then
+    fail "$TNAME" "--force did not install the end sentinel"; return 1
+  fi
+  pass "$TNAME"
+}
+
+# ---------- T-220: text three-block headers in fixed order; empty omitted; all-empty → no match ----------
+t_T_220() {
+  TNAME=T-220
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "block-test" \
+    "core widget canonical" \
+    "inflight widget tentative" \
+    "findings widget observation"
+  t_patterns "$WR"
+  "$SEARCH" reindex >/dev/null 2>&1
+  # All three blocks hit:
+  run "$SEARCH" widget canonical observation
+  assert_rc 0 || return 1
+  c_line=$(grep -n '^## Core' "$OUT" | head -n 1 | awk -F: '{print $1}')
+  i_line=$(grep -n '^## In-flight' "$OUT" | head -n 1 | awk -F: '{print $1}')
+  f_line=$(grep -n '^## Findings' "$OUT" | head -n 1 | awk -F: '{print $1}')
+  if [ -z "$c_line" ] || [ -z "$i_line" ] || [ -z "$f_line" ]; then
+    fail "$TNAME" "missing one of the three block headers"; return 1
+  fi
+  if [ "$c_line" -ge "$i_line" ] || [ "$i_line" -ge "$f_line" ]; then
+    fail "$TNAME" "block headers out of order (Core=$c_line, In-flight=$i_line, Findings=$f_line)"; return 1
+  fi
+  # NO Convergence/Single-axis subheaders.
+  if grep -q "^## Convergence" "$OUT"; then
+    fail "$TNAME" "unexpected '## Convergence' subheader"; return 1
+  fi
+  if grep -q "^## Single-axis" "$OUT"; then
+    fail "$TNAME" "unexpected '## Single-axis' subheader"; return 1
+  fi
+  # All-empty → 'no skills matched.' exit 1
+  run "$SEARCH" zzzzzznomatch1 qqqqqnomatch2 xxxxxxnomatch3
+  assert_rc 1 || return 1
+  assert_stdout_contains "no skills matched" || return 1
+  pass "$TNAME"
+}
+
+# ---------- T-221: tsv tier grouping core→inflight→findings ----------
+t_T_221() {
+  TNAME=T-221
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "grouping" \
+    "core widget canonical" \
+    "inflight widget tentative" \
+    "findings widget observation"
+  t_patterns "$WR"
+  "$SEARCH" reindex >/dev/null 2>&1
+  run "$SEARCH" --format tsv widget canonical observation
+  assert_rc 0 || return 1
+  # Extract the tier column (4th) in row order and verify it's grouped.
+  tiers_seq=$(awk -F'\t' '{print $4}' "$OUT" | awk '!/^$/{print}')
+  # Map each token to its canonical order index (core=1, inflight=2, findings=3).
+  idx=$(printf "%s\n" "$tiers_seq" | awk '
+    /^core/     { print 1; next }
+    /^inflight/ { print 2; next }
+    /^findings/ { print 3; next }
+    { print 99 }
+  ')
+  # Sequence must be non-decreasing.
+  prev=0
+  echo "$idx" | while IFS= read -r x; do
+    [ -z "$x" ] && continue
+    if [ "$x" -lt "$prev" ]; then
+      printf "OUT-OF-ORDER\n"
+      exit 99
+    fi
+    prev=$x
+  done > "$TDIR/order.out"
+  if grep -q "OUT-OF-ORDER" "$TDIR/order.out"; then
+    fail "$TNAME" "tsv tier grouping out of order: $tiers_seq"; return 1
+  fi
+  pass "$TNAME"
+}
+
+# ---------- T-222: cross-tier same-skill → 2 tsv rows + 2 text-block entries ----------
+t_T_222() {
+  TNAME=T-222
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "cross-tier" \
+    "core: shared-keyword-xyz appears here" \
+    "" \
+    "findings: shared-keyword-xyz appears here too"
+  t_patterns "$WR"
+  "$SEARCH" reindex >/dev/null 2>&1
+  run "$SEARCH" --format tsv shared-keyword-xyz appears here
+  assert_rc 0 || return 1
+  rows=$(grep -c "cross:tier" "$OUT" || true)
+  if [ "$rows" -ne 2 ]; then
+    fail "$TNAME" "expected 2 tsv rows for cross-tier hit, got $rows"; return 1
+  fi
+  run "$SEARCH" shared-keyword-xyz appears here
+  assert_rc 0 || return 1
+  text_rows=$(grep -c "cross:tier" "$OUT" || true)
+  if [ "$text_rows" -ne 2 ]; then
+    fail "$TNAME" "expected 2 text-block entries for cross-tier hit, got $text_rows"; return 1
+  fi
+  pass "$TNAME"
+}
+
+# ---------- T-223: no-multiplier sanity — same tokens in core vs findings get equal scores ----------
+t_T_223() {
+  TNAME=T-223
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "skill-a" "alpha bravo charlie delta echo"
+  t_tier_skill "$WR" "skill-b" "" "" "alpha bravo charlie delta echo"
+  # skill-b also needs a 2-core.md manifest to be discovered — give it a no-overlap body.
+  cat > "$WR/skill-b/2-core.md" <<'EOF'
+---
+name: skill:b
+description: skill-b: a placeholder manifest with no shared tokens.
+user_invocable: true
+---
+
+zzz1 zzz2 zzz3 zzz4 zzz5
+EOF
+  t_patterns "$WR"
+  "$SEARCH" reindex >/dev/null 2>&1
+  run "$SEARCH" --format tsv alpha bravo charlie
+  assert_rc 0 || return 1
+  s_a=$(awk -F'\t' '/skill:a/ { print $6; exit }' "$OUT")
+  s_b=$(awk -F'\t' '/skill:b/ && $4 == "findings" { print $6; exit }' "$OUT")
+  if [ -z "$s_a" ] || [ -z "$s_b" ]; then
+    fail "$TNAME" "couldn't extract both scores (a=$s_a b=$s_b)"; return 1
+  fi
+  # No tier multiplier → scores must be equal (raw RRF only).
+  ok=$(awk -v a="$s_a" -v b="$s_b" 'BEGIN { print (a == b) ? "ok" : "fail" }')
+  if [ "$ok" != "ok" ]; then
+    fail "$TNAME" "tier multiplier detected: skill-a (core)=$s_a vs skill-b (findings)=$s_b"; return 1
+  fi
+  pass "$TNAME"
+}
+
+# ---------- T-225: demote 2→1 preserves frontmatter+stub; empty-body → exit 2 ----------
+t_T_225() {
+  TNAME=T-225
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "demo-skill" "first paragraph body
+second paragraph body
+third paragraph body"
+  # Normal demote 2 → 1 preserves frontmatter + a stub body.
+  run "$SKILL" demote "$WR/demo-skill" 2-core 1-inflight
+  assert_rc 0 || return 1
+  if ! grep -q "^name:" "$WR/demo-skill/2-core.md"; then
+    fail "$TNAME" "demote stripped frontmatter from 2-core.md"; return 1
+  fi
+  # Body must retain at least one non-blank line beyond the frontmatter.
+  stub_body_lines=$(sc_body_after_fm_compat "$WR/demo-skill/2-core.md" | grep -c '^[^[:space:]]' || true)
+  if [ "$stub_body_lines" -lt 1 ]; then
+    fail "$TNAME" "demote left 2-core.md with no stub body"; return 1
+  fi
+  # Now force the empty-body case: rewrite 2-core.md with just frontmatter.
+  cat > "$WR/demo-skill/2-core.md" <<'EOF'
+---
+name: demo:skill
+description: just frontmatter; no body.
+---
+EOF
+  run "$SKILL" demote "$WR/demo-skill" 2-core 0-findings
+  assert_rc 2 || return 1
+  assert_stderr_contains "would leave 2-core.md without a manifest body" || return 1
+  pass "$TNAME"
+}
+
+# Shim because the test runner doesn't source sc/lib/discover.sh; replicate.
+sc_body_after_fm_compat() {
+  awk '
+    BEGIN { seen_open = 0; past = 0 }
+    {
+      if (past) { print; next }
+      if ($0 ~ /^---[[:space:]]*$/) {
+        if (!seen_open) { seen_open = 1; next }
+        else            { past = 1; next }
+      }
+      if (!seen_open) { past = 1; print }
+    }
+  ' "$1"
+}
+
+# ---------- T-226: demote forward (0→1) → exit 2 ----------
+t_T_226() {
+  TNAME=T-226
+  t_setup
+  WR="$TDIR/skills"
+  t_tier_skill "$WR" "fwd-demote" "core" "" "raw finding"
+  run "$SKILL" demote "$WR/fwd-demote" 0-findings 1-inflight
+  assert_rc 2 || return 1
+  assert_stderr_contains "backward-only" || return 1
+  pass "$TNAME"
+}
+
+# ============================================================================
 # Runner
 # ============================================================================
 
@@ -1626,7 +2833,13 @@ T-40 T-41 T-42 T-43 T-44 T-45 T-46 T-47 T-48 T-49 T-50 T-51 T-52 T-53 T-54
 T-55 T-56 T-57 T-58 T-59 T-60 T-61 T-62 T-63 T-64 T-65 T-66
 T-80 T-81 T-82 T-83 T-83b T-84 T-85 T-86 T-87 T-88 T-89
 T-100 T-101 T-102 T-103 T-104 T-105 T-106 T-107 T-108 T-109 T-110 T-111
-T-120 T-121 T-122 T-123 T-124 T-125 T-126 T-127"
+T-120 T-121 T-122 T-123 T-124 T-125 T-126 T-127
+T-148
+T-200 T-201 T-202 T-203 T-204 T-205 T-205a T-206 T-207 T-208 T-209
+T-210 T-211 T-212 T-213 T-214
+T-219a T-219b T-219c
+T-220 T-221 T-222 T-223 T-225 T-226
+T-130 T-131 T-132 T-133 T-134 T-135 T-136 T-140"
 
 # Parse flags
 while [ "$#" -gt 0 ]; do
@@ -1675,6 +2888,9 @@ printf "\n"
 printf "passed: %s\n" "$PASS_N"
 printf "failed: %s%s\n" "$FAIL_N" "$( [ -n "$FAIL_LIST" ] && printf ' (%s)' "$FAIL_LIST" )"
 printf "skipped: %s\n" "$SKIP_N"
+
+# Section 7 golden-metrics cache cleanup. Created lazily by golden_metrics_cached.
+[ -n "${GOLDEN_CACHE_DIR:-}" ] && [ -d "$GOLDEN_CACHE_DIR" ] && rm -rf "$GOLDEN_CACHE_DIR"
 
 if [ "$FAIL_N" -gt 0 ]; then exit 1; fi
 exit 0

@@ -6,7 +6,7 @@ user_invocable: true
 
 # sc:list — enumerate every registered skill
 
-Skill sources live in directories listed in `~/.sc/repos.patterns` (one `<abs-root><TAB><pattern>` per line). `sc:list` walks every registered root, discovers every `SKILL.md` under it, and prints one row per skill.
+Skill sources live in directories listed in `~/.sc/repos.patterns` (one `<abs-root><TAB><pattern>` per line). `sc:list` walks every registered root, discovers every skill dir (one containing either `2-core.md` — preferred — or legacy `SKILL.md`), and prints one row per skill.
 
 This is the **inventory** view. Use `sc:search` when you want ranked relevance for a specific intent; use `sc:list` when you want the whole catalog.
 
@@ -45,9 +45,9 @@ Flags compose: `sh ~/.sc/list/action --root /Users/me/Projects/my-skills --match
   total: 8 skill(s) across 2 root(s)
   ```
 
-- **tsv** — one row per skill: `name<TAB>dirname<TAB>description<TAB>path<TAB>root`. Stable column order; safe to pipe to `awk`, `cut`, etc.
+- **tsv** — one row per skill: `name<TAB>dirname<TAB>description<TAB>path<TAB>root<TAB>tiers`. The `tiers` column lists which tier files exist for the skill, comma-separated in numeric order (e.g. `0,1,2` for a skill with all three; `2` for a manifest-only skill). Stable column order; safe to pipe to `awk`, `cut`, etc.
 
-- **json** — `{"results":[{"name":..., "dirname":..., "description":..., "path":..., "root":...}, ...], "count": N}`. Hand-rolled (no jq dependency).
+- **json** — `{"results":[{"name":..., "dirname":..., "description":..., "path":..., "root":..., "tiers":...}, ...], "count": N}`. Hand-rolled (no jq dependency).
 
 ## Exit codes
 

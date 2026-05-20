@@ -1,25 +1,34 @@
 #!/bin/sh
 # sc:crud — deterministic helpers for the sc:crud procedure.
 #
-# The procedure (sc/crud/SKILL.md) covers the steps that need judgment
+# The procedure (sc/crud/2-core.md) covers the steps that need judgment
 # (decide update-vs-create, choose target repo, write description prose).
 # This script covers the steps that don't — pure filesystem operations
-# that produce the same result every time:
+# that produce the same result every time.
+#
+# Skills use a three-tier directory format:
+#   2-core.md      manifest (frontmatter + canonical body)   — required (preferred)
+#   1-inflight.md  hypotheses being tried / refined          — optional
+#   0-findings.md  raw observations, append-only             — optional
+# Legacy single-file SKILL.md is still accepted for back-compat.
 #
 # Subcommands:
-#   collision-check <dirname>        exit 0=ok, 1=collision (prints colliding paths)
-#   scaffold <target-dir>            write SKILL.md template + executable action stub
+#   collision-check <dirname>
+#   scaffold <target-dir>            write 2-core.md + 0-findings.md + executable action stub
 #                                    (name is derived from basename via the first-dash rule)
-#   validate <skill-dir>             check SKILL.md exists + has required frontmatter
+#   validate <skill-dir>             check manifest exists + has required frontmatter
 #                                    fields + any *.sh / action files are executable.
-#                                    exit 0=ok, 1=issues (printed on stderr).
-#   trash <source-dir>               soft-delete to ~/.sc/trash/<ts>-<dirname>/ +
-#                                    write .sc-trash-meta.json. Prints trash path.
+#                                    Warns if both 0-findings and 1-inflight are missing.
+#   promote <dir> <from> <to>        move body forward (0→1, 1→2, 0→2). Frontmatter stays.
+#   demote  <dir> <from> <to>        move body backward (2→1, 1→0, 2→0). Refuses if it
+#                                    would leave 2-core.md without a body.
+#   trash <source-dir>               soft-delete the whole skill dir (all tier files +
+#                                    action) to ~/.sc/trash/<ts>-<dirname>/.
 #   restore <trash-entry>            read meta JSON, mv back to orig_path, drop meta.
-#   import-preview <root>            walk root for SKILL.md, emit TSV:
-#                                    path<TAB>name<TAB>description<TAB>issues
+#   import-preview <root>            walk root for 2-core.md OR SKILL.md, emit TSV:
+#                                    path<TAB>name<TAB>description<TAB>issues<TAB>format
 #
-# Exit: 0=ok, 1=problem (explanation on stderr), 2=usage/config error.
+# Exit: 0=ok, 1=problem (explanation on stderr), 2=usage/refusal.
 
 set -eu
 
@@ -53,21 +62,45 @@ usage() {
   cat <<'EOF'
 usage: action <subcommand> [args]
 
-  collision-check <dirname>     exit 0=ok, 1=collision (prints colliding paths)
-  scaffold <target-dir>         write SKILL.md + executable action stub
-  validate <skill-dir>          check structure; exit 0=ok, 1=issues
-  trash <source-dir>            soft-delete to ~/.sc/trash/; prints trash path
-  restore <trash-entry>         move back to orig_path from meta JSON
-  import-preview <root>         emit TSV: path<TAB>name<TAB>description<TAB>issues
+  collision-check <dirname>      exit 0=ok, 1=collision (prints colliding paths)
+  scaffold <target-dir>          write 2-core.md + 0-findings.md + action stub
+  validate <skill-dir>           check structure; exit 0=ok, 1=issues
+  promote <dir> <from> <to>      forward only: 0→1, 1→2, 0→2 (refuses backward/empty)
+  demote  <dir> <from> <to>      backward only: 2→1, 1→0, 2→0 (refuses if it would
+                                 leave 2-core.md without a body)
+  trash <source-dir>             soft-delete to ~/.sc/trash/
+  restore <trash-entry>          move back to orig_path from meta JSON
+  import-preview <root>          emit TSV: path<TAB>name<TAB>description<TAB>issues<TAB>format
 
-exit: 0=ok, 1=problem, 2=usage/config
+  tier names: 0-findings | 1-inflight | 2-core
+
+exit: 0=ok, 1=problem, 2=usage/refusal
 EOF
 }
 
+# ----- tier_file <skill-dir> <tier-name>: emit absolute path to that tier's file -----
+# Accepts tier-name as either short ("findings", "inflight", "core") or canonical
+# ("0-findings", "1-inflight", "2-core").
+tier_file() {
+  case "$2" in
+    0-findings|findings) printf "%s/0-findings.md\n" "$1" ;;
+    1-inflight|inflight) printf "%s/1-inflight.md\n" "$1" ;;
+    2-core|core)         printf "%s/2-core.md\n" "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Canonical tier rank: lower number → earlier in workflow.
+tier_rank() {
+  case "$1" in
+    0-findings|findings) printf "0\n" ;;
+    1-inflight|inflight) printf "1\n" ;;
+    2-core|core)         printf "2\n" ;;
+    *) return 1 ;;
+  esac
+}
+
 # ----- collision-check: any existing skill directory has this basename? -----
-# Pipe-to-while subshells under `set -e` propagate the last iteration's exit
-# status. Trailing `:` keeps the loop body's last command at exit 0 so the
-# pipeline never accidentally kills the script when no match is found.
 cmd_collision_check() {
   dirname="${1:?dirname required}"
   hits_file=$(mktemp -t sc_crud_hits.XXXXXX)
@@ -86,7 +119,7 @@ cmd_collision_check() {
   return 0
 }
 
-# ----- scaffold: write SKILL.md + action stub at target-dir -----
+# ----- scaffold: write 2-core.md + 0-findings.md + action stub at target-dir -----
 cmd_scaffold() {
   target="${1:?target-dir required}"
   if [ -e "$target" ]; then
@@ -97,7 +130,7 @@ cmd_scaffold() {
   name=$(sc_name_from_dirname "$dirname")
 
   mkdir -p "$target"
-  cat > "$target/SKILL.md" <<EOF
+  cat > "$target/2-core.md" <<EOF
 ---
 name: $name
 description: TODO — one trigger-style sentence: what the skill does + WHEN to use it. Front-load synonyms users will type.
@@ -107,6 +140,17 @@ user_invocable: true
 # $name
 
 TODO — describe the procedure. Include concrete CLI examples, when-to-use and when-NOT-to-use guidance, and links to related skills.
+EOF
+
+  cat > "$target/0-findings.md" <<'EOF'
+# Findings (append-only)
+
+Raw observations the agent has accumulated for this skill — things that *might*
+matter later but aren't promoted into the canonical procedure yet. Each entry
+is one bullet. Do NOT rely on temporal ordering; readers should treat this as
+an unordered set.
+
+- (none yet)
 EOF
 
   cat > "$target/action" <<'EOF'
@@ -119,9 +163,10 @@ EOF
   chmod +x "$target/action"
 
   printf "scaffolded: %s\n" "$target"
-  printf "  SKILL.md   (name=%s)\n" "$name"
-  printf "  action     (executable stub)\n"
-  printf "next: edit SKILL.md (front-load triggers in description), implement or delete action,\n"
+  printf "  2-core.md     (name=%s)\n" "$name"
+  printf "  0-findings.md (append-only observations)\n"
+  printf "  action        (executable stub)\n"
+  printf "next: edit 2-core.md (front-load triggers in description), implement or delete action,\n"
   printf "      then run: sh ~/.sc/crud/action validate %s\n" "$target"
 }
 
@@ -132,24 +177,35 @@ cmd_validate() {
     sc_err "not a directory: $d"
     return 1
   fi
-  smd="$d/SKILL.md"
   issues_file=$(mktemp -t sc_crud_val.XXXXXX)
   : > "$issues_file"
 
-  if [ ! -f "$smd" ]; then
-    printf "missing SKILL.md\n" >> "$issues_file"
+  # Manifest = 2-core.md preferred, SKILL.md legacy.
+  manifest=""
+  if [ -f "$d/2-core.md" ]; then
+    manifest="$d/2-core.md"
+  # REMOVE NEXT CYCLE: legacy SKILL.md support
+  elif [ -f "$d/SKILL.md" ]; then
+    manifest="$d/SKILL.md"
+  fi
+
+  if [ -z "$manifest" ]; then
+    printf "missing manifest (2-core.md or SKILL.md)\n" >> "$issues_file"
   else
-    # Check frontmatter present (sc_has_frontmatter returns 0=yes, 1=no).
-    if ! sc_has_frontmatter "$smd"; then
-      printf "SKILL.md has no frontmatter block\n" >> "$issues_file"
+    if ! sc_has_frontmatter "$manifest"; then
+      printf "%s has no frontmatter block\n" "$(basename "$manifest")" >> "$issues_file"
     else
-      name_v=$(sc_fm_field name "$smd")
-      desc_v=$(sc_fm_field description "$smd")
+      name_v=$(sc_fm_field name "$manifest")
+      desc_v=$(sc_fm_field description "$manifest")
       [ -z "$name_v" ] && printf "frontmatter: name is empty\n" >> "$issues_file"
       [ -z "$desc_v" ] && printf "frontmatter: description is empty\n" >> "$issues_file"
-      # No dirname-vs-name check: layouts vary (e.g. skill-core nests sc:list at
-      # sc/list/ rather than sc/sc-list/). Authors pick their own namespacing.
     fi
+  fi
+
+  # Warn (do not fail) if BOTH 0-findings and 1-inflight are missing. A skill
+  # may legitimately ship with just a manifest; this is a curation prompt.
+  if [ ! -f "$d/0-findings.md" ] && [ ! -f "$d/1-inflight.md" ]; then
+    sc_warn "no 0-findings.md or 1-inflight.md in $d (curation tier files missing — informational)"
   fi
 
   # Any *.sh or `action` file in dir should be executable.
@@ -169,7 +225,148 @@ cmd_validate() {
   return 0
 }
 
-# ----- trash: soft-delete to ~/.sc/trash/<ts>-<dirname>/ -----
+# ----- promote: move body forward (0→1, 1→2, 0→2). Frontmatter never moves. -----
+cmd_promote() {
+  d="${1:?skill-dir required}"
+  src="${2:?source tier required (0-findings|1-inflight)}"
+  dst="${3:?dest tier required (1-inflight|2-core)}"
+  cmd_move "promote" "$d" "$src" "$dst" forward
+}
+
+# ----- demote: move body backward (2→1, 1→0, 2→0). -----
+cmd_demote() {
+  d="${1:?skill-dir required}"
+  src="${2:?source tier required (1-inflight|2-core)}"
+  dst="${3:?dest tier required (0-findings|1-inflight)}"
+  cmd_move "demote" "$d" "$src" "$dst" backward
+}
+
+# ----- cmd_move <verb> <dir> <src-tier> <dst-tier> <direction>: shared mover -----
+cmd_move() {
+  verb="$1"; d="$2"; src="$3"; dst="$4"; direction="$5"
+  if [ ! -d "$d" ]; then sc_err "not a directory: $d"; return 1; fi
+
+  src_rank=$(tier_rank "$src") || { sc_err "unknown tier: $src"; return 2; }
+  dst_rank=$(tier_rank "$dst") || { sc_err "unknown tier: $dst"; return 2; }
+  if [ "$src_rank" = "$dst_rank" ]; then
+    sc_err "$verb refused: src == dst ($src)"
+    return 2
+  fi
+
+  case "$direction" in
+    forward)
+      if [ "$dst_rank" -le "$src_rank" ]; then
+        sc_err "promote is forward-only; refusing $src → $dst (use demote for backward)"
+        return 2
+      fi
+      ;;
+    backward)
+      if [ "$dst_rank" -ge "$src_rank" ]; then
+        sc_err "demote is backward-only; refusing $src → $dst (use promote for forward)"
+        return 2
+      fi
+      ;;
+  esac
+
+  src_file=$(tier_file "$d" "$src")
+  dst_file=$(tier_file "$d" "$dst")
+
+  if [ ! -f "$src_file" ]; then
+    sc_err "$verb refused: source file missing: $src_file"
+    return 2
+  fi
+  # Empty source → refuse.
+  if [ ! -s "$src_file" ]; then
+    sc_err "$verb refused: source is empty: $src_file"
+    return 2
+  fi
+
+  # Special case: demoting FROM 2-core.md would strip the manifest if we moved
+  # the whole body. Refuse hard unless 2-core.md retains a frontmatter block
+  # AND at least one non-frontmatter line.
+  if [ "$verb" = "demote" ] && [ "$src" = "2-core" -o "$src" = "core" ]; then
+    if ! sc_has_frontmatter "$src_file"; then
+      sc_err "demote would leave 2-core.md without a manifest body. Preserve frontmatter and at least a stub body, or use 'sh action trash' to remove the whole skill."
+      return 2
+    fi
+    # Body must remain non-empty after the move. We'll move only the body
+    # (post-frontmatter) and require the user to leave a stub.
+    body_lines=$(sc_body_after_fm "$src_file" | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')
+    if [ "$body_lines" -le 1 ]; then
+      sc_err "demote would leave 2-core.md without a manifest body. Preserve frontmatter and at least a stub body, or use 'sh action trash' to remove the whole skill."
+      return 2
+    fi
+  fi
+
+  ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  marker="<!-- ${verb}d from ${src} at ${ts} -->"
+
+  # For 2-core source: extract the body, leave a stub behind that retains the
+  # frontmatter + a "(promoted/demoted body — see <dst>)" placeholder. For
+  # 0-findings / 1-inflight source: move entire content, leave the source file
+  # empty (file kept so future appends still work).
+  if [ "$src" = "2-core" ] || [ "$src" = "core" ]; then
+    # Demote-from-core path. The pre-check above already enforced a remaining
+    # non-empty body; here we still preserve frontmatter + the FIRST body line
+    # as a stub so the manifest stays meaningful.
+    fm_tmp=$(mktemp -t sc_fm.XXXXXX)
+    body_tmp=$(mktemp -t sc_bd.XXXXXX)
+    # Extract frontmatter (lines up to and including the closing ---).
+    awk '
+      BEGIN { seen_open = 0; done = 0 }
+      done { next }
+      /^---[[:space:]]*$/ {
+        print
+        if (!seen_open) { seen_open = 1; next }
+        else            { done = 1; next }
+      }
+      seen_open { print }
+    ' "$src_file" > "$fm_tmp"
+    # Extract body
+    sc_body_after_fm "$src_file" > "$body_tmp"
+
+    # Append body to dst, with marker.
+    if [ -s "$dst_file" ]; then
+      {
+        cat "$dst_file"
+        printf "\n%s\n" "$marker"
+        cat "$body_tmp"
+      } > "$dst_file.tmp" && mv "$dst_file.tmp" "$dst_file"
+    else
+      {
+        printf "%s\n" "$marker"
+        cat "$body_tmp"
+      } > "$dst_file"
+    fi
+    # Leave a stub body behind 2-core.md (keep first non-blank body line).
+    stub=$(awk 'NF { print; exit }' "$body_tmp")
+    [ -z "$stub" ] && stub="(body $verb""d to $dst — see $(basename "$dst_file"))"
+    {
+      cat "$fm_tmp"
+      printf "\n%s\n" "$stub"
+    } > "$src_file.tmp" && mv "$src_file.tmp" "$src_file"
+    rm -f "$fm_tmp" "$body_tmp"
+  else
+    # Source is 0-findings or 1-inflight. Move ENTIRE content; truncate source.
+    if [ -s "$dst_file" ]; then
+      {
+        cat "$dst_file"
+        printf "\n%s\n" "$marker"
+        cat "$src_file"
+      } > "$dst_file.tmp" && mv "$dst_file.tmp" "$dst_file"
+    else
+      {
+        printf "%s\n" "$marker"
+        cat "$src_file"
+      } > "$dst_file"
+    fi
+    : > "$src_file"
+  fi
+
+  printf "%sd: %s/%s → %s/%s\n" "$verb" "$(basename "$d")" "$(basename "$src_file")" "$(basename "$d")" "$(basename "$dst_file")"
+}
+
+# ----- trash: soft-delete to ~/.sc/trash/<ts>-<dirname>/ (moves whole dir) -----
 cmd_trash() {
   src="${1:?source-dir required}"
   if [ ! -d "$src" ]; then
@@ -189,8 +386,6 @@ cmd_trash() {
   fi
   mv "$src_abs" "$target"
 
-  # Hand-rolled JSON (no jq dependency). orig_path comes from a controlled abs
-  # path; still escape backslashes + double-quotes for safety.
   esc_path=$(printf "%s" "$src_abs" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
   esc_name=$(printf "%s" "$dirname" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
   cat > "$target/.sc-trash-meta.json" <<EOF
@@ -212,8 +407,6 @@ cmd_restore() {
     sc_err "missing meta: $meta"
     return 1
   fi
-  # Extract orig_path with awk (POSIX, no jq). Matches "orig_path":"<value>"
-  # and unescapes \" and \\.
   orig=$(awk '
     {
       n = index($0, "\"orig_path\"")
@@ -254,25 +447,32 @@ cmd_restore() {
   printf "restored: %s\n" "$orig"
 }
 
-# ----- import-preview: walk root, emit TSV row per discovered SKILL.md -----
+# ----- import-preview: walk root, emit TSV row per discovered manifest -----
+# Columns: path<TAB>name<TAB>description<TAB>issues<TAB>format
+# format = "tiered" if 2-core.md present, "legacy" if only SKILL.md.
 cmd_import_preview() {
   root="${1:?root required}"
   if [ ! -d "$root" ]; then
     sc_err "not a directory: $root"
     return 1
   fi
-  found=0
-  find "$root" -type f -name SKILL.md 2>/dev/null | sort | while IFS= read -r smd; do
-    d=$(dirname "$smd")
-    name_v=$(sc_fm_field name "$smd")
-    desc_v=$(sc_fm_field description "$smd")
+  # REMOVE NEXT CYCLE: legacy SKILL.md support
+  find "$root" -type f \( -name 2-core.md -o -name SKILL.md \) 2>/dev/null | sort | while IFS= read -r f; do
+    d=$(dirname "$f")
+    base=$(basename "$f")
+    # If 2-core.md and SKILL.md both exist, prefer 2-core.md and skip the SKILL.md row.
+    if [ "$base" = "SKILL.md" ] && [ -f "$d/2-core.md" ]; then continue; fi
+    fmt="tiered"
+    [ "$base" = "SKILL.md" ] && fmt="legacy"
+    name_v=$(sc_fm_field name "$f")
+    desc_v=$(sc_fm_field description "$f")
     issues=""
     [ -z "$name_v" ]  && issues="${issues}${issues:+;}missing-name"
     [ -z "$desc_v" ] && issues="${issues}${issues:+;}missing-description"
-    sc_has_frontmatter "$smd" || issues="${issues}${issues:+;}no-frontmatter"
+    sc_has_frontmatter "$f" || issues="${issues}${issues:+;}no-frontmatter"
     name_v=$(printf "%s" "$name_v" | tr '\t\n' '  ')
     desc_v=$(printf "%s" "$desc_v" | tr '\t\n' '  ')
-    printf "%s\t%s\t%s\t%s\n" "$d" "$name_v" "$desc_v" "$issues"
+    printf "%s\t%s\t%s\t%s\t%s\n" "$d" "$name_v" "$desc_v" "$issues" "$fmt"
   done
 }
 
@@ -287,6 +487,8 @@ main() {
     collision-check) cmd_collision_check "$@" ;;
     scaffold)        cmd_scaffold "$@" ;;
     validate)        cmd_validate "$@" ;;
+    promote)         cmd_promote "$@" ;;
+    demote)          cmd_demote "$@" ;;
     trash)           cmd_trash "$@" ;;
     restore)         cmd_restore "$@" ;;
     import-preview)  cmd_import_preview "$@" ;;

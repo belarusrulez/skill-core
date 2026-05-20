@@ -137,7 +137,7 @@ if [ -s "$roots_filter_file" ]; then
   done < "$roots_filter_file"
 fi
 
-# Build the filtered row list as TSV: name\tdirname\tdescription\tpath\troot
+# Build the filtered row list as TSV: name\tdirname\tdescription\tpath\troot\ttiers
 rows_file=$(mktemp -t sc_list_rows.XXXXXX)
 # shellcheck disable=SC2064
 trap "rm -f \"$dirs_file\" \"$roots_filter_file\" \"$roots_file\" \"$rows_file\"" EXIT INT TERM
@@ -158,21 +158,39 @@ attribute_root() {
   printf "%s\n" "$best"
 }
 
+# tiers_for_dir <dir>: emit comma-joined list of tier-prefix digits in numeric
+# order across (0-findings, 1-inflight, 2-core). Manifest-only skills (just
+# 2-core.md or just SKILL.md) emit "2". Legacy SKILL.md is reported as "2"
+# since it occupies the core tier.
+# REMOVE NEXT CYCLE: legacy SKILL.md support
+tiers_for_dir() {
+  out=""
+  [ -f "$1/0-findings.md" ] && out="0"
+  if [ -f "$1/1-inflight.md" ]; then
+    [ -n "$out" ] && out="$out,1" || out="1"
+  fi
+  if [ -f "$1/2-core.md" ] || [ -f "$1/SKILL.md" ]; then
+    [ -n "$out" ] && out="$out,2" || out="2"
+  fi
+  printf "%s\n" "$out"
+}
+
 while IFS= read -r d; do
   [ -d "$d" ] || continue
-  smd="$d/SKILL.md"
-  [ -f "$smd" ] || continue
+  manifest=$(sc_manifest_file "$d")
+  [ -n "$manifest" ] || continue
   dirname_v=$(basename "$d")
   match_dirname "$dirname_v" || continue
   root_v=$(attribute_root "$d")
   [ -n "$root_v" ] || continue
   root_allowed "$root_v" || continue
-  name_v=$(sc_fm_field name "$smd")
-  desc_v=$(sc_fm_field description "$smd")
+  name_v=$(sc_fm_field name "$manifest")
+  desc_v=$(sc_fm_field description "$manifest")
+  tiers_v=$(tiers_for_dir "$d")
   # Replace TAB/newline in fields with spaces so TSV stays well-formed.
   name_v=$(printf "%s" "$name_v" | tr '\t\n' '  ')
   desc_v=$(printf "%s" "$desc_v" | tr '\t\n' '  ')
-  printf "%s\t%s\t%s\t%s\t%s\n" "$name_v" "$dirname_v" "$desc_v" "$d" "$root_v" >> "$rows_file"
+  printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$name_v" "$dirname_v" "$desc_v" "$d" "$root_v" "$tiers_v" >> "$rows_file"
 done < "$dirs_file"
 
 # Sort by root, then name.
@@ -206,11 +224,11 @@ case "$format" in
   json)
     printf '{"results":['
     first=1
-    while IFS=$(printf '\t') read -r name dirname description path root; do
+    while IFS=$(printf '\t') read -r name dirname description path root tiers; do
       je() { printf "%s" "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
       if [ "$first" -eq 1 ]; then first=0; else printf ","; fi
-      printf '{"name":"%s","dirname":"%s","description":"%s","path":"%s","root":"%s"}' \
-        "$(je "$name")" "$(je "$dirname")" "$(je "$description")" "$(je "$path")" "$(je "$root")"
+      printf '{"name":"%s","dirname":"%s","description":"%s","path":"%s","root":"%s","tiers":"%s"}' \
+        "$(je "$name")" "$(je "$dirname")" "$(je "$description")" "$(je "$path")" "$(je "$root")" "$(je "$tiers")"
     done < "$rows_file"
     printf '],"count":%s}\n' "$total"
     ;;
@@ -227,7 +245,7 @@ case "$format" in
       awk -F'\t' -v r="$r" '$5 == r {
         desc = $3
         if (length(desc) > 70) desc = substr(desc, 1, 67) "..."
-        printf "  %-22s %s\n           → %s\n", $1, desc, $4
+        printf "  %-22s tiers=%s %s\n           → %s\n", $1, $6, desc, $4
       }' "$rows_file"
       printf "\n"
     done < "$uniq_roots"

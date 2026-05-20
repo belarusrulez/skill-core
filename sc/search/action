@@ -1,6 +1,12 @@
 #!/bin/sh
 # sc:search — context-less skill search via SQLite FTS5 + Reciprocal Rank Fusion.
 #
+# Skills are stored in a three-tier directory format:
+#   2-core.md      manifest (frontmatter + canonical body)         — tier=core
+#   1-inflight.md  hypotheses being tried / refined                — tier=inflight
+#   0-findings.md  raw observations, append-only                   — tier=findings
+# Legacy single-file SKILL.md is still indexed under tier=core for back-compat.
+#
 # Subcommands:
 #   search <q1> [q2] [q3] ...   multi-axis RRF search (default if first arg looks like a query)
 #   reindex                     rebuild FTS5 index atomically
@@ -19,6 +25,16 @@ SC_INDEX="$SC_SEARCH_DIR/index.db"
 SC_INDEX_TMP="$SC_SEARCH_DIR/index.db.tmp"
 SC_INDEX_HASH="$SC_SEARCH_DIR/.index_hash"
 SC_LAST_Q="$SC_SEARCH_DIR/.last_queries"
+
+# Schema for the FTS5 virtual table. Whitespace inside this string is part of
+# the hash input — touching it forces a reindex. `tier` is UNINDEXED so it
+# doesn't participate in bm25() weights; the bm25 tuple stays (10, 8, 5, 4)
+# over (name, dirname, description, content).
+SC_SCHEMA_DDL='CREATE VIRTUAL TABLE skills USING fts5(
+  name, dirname, path UNINDEXED, tier UNINDEXED,
+  description, content,
+  tokenize='"'"'unicode61'"'"'
+);'
 
 # Resolve script dir → load shared helpers. We must follow symlinks so that
 # invocation via ~/.sc/search/action (a symlink to the real source) still finds
@@ -54,6 +70,28 @@ discover_skills()  { sc_discover_skills "$@"; }
 fm_field()         { sc_fm_field "$@"; }
 body_after_fm()    { sc_body_after_fm "$@"; }
 
+# ----- index_tier <db> <skill-dir> <file> <tier-name>: insert one FTS row -----
+# Always reads frontmatter `name` / `description` from the skill's manifest
+# (2-core.md or legacy SKILL.md) so every tier row carries the same skill
+# identity — only the content + tier vary across the rows.
+index_tier() {
+  db="$1"; dir="$2"; file="$3"; tier="$4"
+  [ -f "$file" ] || return 0
+  manifest=$(sc_manifest_file "$dir")
+  [ -n "$manifest" ] || return 0
+  dirname_v=$(basename "$dir")
+  name_v=$(fm_field name "$manifest")
+  desc_v=$(fm_field description "$manifest")
+  body_v=$(body_after_fm "$file")
+  n_e=$(printf "%s"  "$name_v"     | sql_esc)
+  dn_e=$(printf "%s" "$dirname_v"  | sql_esc)
+  p_e=$(printf "%s"  "$dir"        | sql_esc)
+  t_e=$(printf "%s"  "$tier"       | sql_esc)
+  de_e=$(printf "%s" "$desc_v"     | sql_esc)
+  b_e=$(printf "%s"  "$body_v"     | sql_esc)
+  sqlite3 "$db" "INSERT INTO skills(name,dirname,path,tier,description,content) VALUES ('$n_e','$dn_e','$p_e','$t_e','$de_e','$b_e');"
+}
+
 # ----- reindex: rebuild FTS5 index atomically -----
 cmd_reindex() {
   # Accept --full as a no-op for forward-compat (we always do a full rebuild).
@@ -67,13 +105,10 @@ cmd_reindex() {
   rm -f "$SC_INDEX_TMP"
 
   # Create schema in tmp DB
-  sqlite3 "$SC_INDEX_TMP" <<'SQL' || { err "failed to create index schema"; return 3; }
-CREATE VIRTUAL TABLE skills USING fts5(
-  name, dirname, path UNINDEXED,
-  description, content,
-  tokenize='unicode61'
-);
-SQL
+  if ! printf "%s\n" "$SC_SCHEMA_DDL" | sqlite3 "$SC_INDEX_TMP"; then
+    err "failed to create index schema"
+    return 3
+  fi
 
   # Materialize the skill-dir list to avoid a subshell pipe (so we can track count
   # in the outer shell and propagate `return 3` on failure).
@@ -84,25 +119,35 @@ SQL
   fail=0
   while IFS= read -r d; do
     [ -d "$d" ] || continue
-    smd="$d/SKILL.md"
-    [ -f "$smd" ] || continue
-    dirname_v=$(basename "$d")
-    name_v=$(fm_field name "$smd")
-    desc_v=$(fm_field description "$smd")
-    body_v=$(body_after_fm "$smd")
-
-    n_e=$(printf "%s"  "$name_v"     | sql_esc)
-    dn_e=$(printf "%s" "$dirname_v"  | sql_esc)
-    p_e=$(printf "%s"  "$d"          | sql_esc)
-    de_e=$(printf "%s" "$desc_v"     | sql_esc)
-    b_e=$(printf "%s"  "$body_v"     | sql_esc)
-
-    if ! sqlite3 "$SC_INDEX_TMP" "INSERT INTO skills(name,dirname,path,description,content) VALUES ('$n_e','$dn_e','$p_e','$de_e','$b_e');"; then
-      err "insert failed for $d"
-      fail=1
-      break
+    inserted=0
+    # 2-core.md (preferred) — tier=core
+    if [ -f "$d/2-core.md" ]; then
+      if ! index_tier "$SC_INDEX_TMP" "$d" "$d/2-core.md" core; then
+        err "insert failed for $d (core)"; fail=1; break
+      fi
+      inserted=1
+    else
+      # REMOVE NEXT CYCLE: legacy SKILL.md support
+      if [ -f "$d/SKILL.md" ]; then
+        if ! index_tier "$SC_INDEX_TMP" "$d" "$d/SKILL.md" core; then
+          err "insert failed for $d (core/legacy)"; fail=1; break
+        fi
+        inserted=1
+      fi
     fi
-    count=$((count + 1))
+    # 1-inflight.md — tier=inflight (optional)
+    if [ -f "$d/1-inflight.md" ]; then
+      if ! index_tier "$SC_INDEX_TMP" "$d" "$d/1-inflight.md" inflight; then
+        err "insert failed for $d (inflight)"; fail=1; break
+      fi
+    fi
+    # 0-findings.md — tier=findings (optional)
+    if [ -f "$d/0-findings.md" ]; then
+      if ! index_tier "$SC_INDEX_TMP" "$d" "$d/0-findings.md" findings; then
+        err "insert failed for $d (findings)"; fail=1; break
+      fi
+    fi
+    [ "$inserted" -eq 1 ] && count=$((count + 1))
   done < "$dirs_file"
   rm -f "$dirs_file"
 
@@ -126,40 +171,82 @@ SQL
   printf "indexed %s skill(s) into %s\n" "$count" "$SC_INDEX"
 }
 
-# ----- compute_skills_hash: SHA-256 over <path>+<content> of every SKILL.md -----
-# Stable as long as the set of indexed skills and their contents don't change.
-# Uses discover_skills so the hash always matches what cmd_reindex would write.
+# ----- compute_skills_hash: SHA-256 over <DDL>+<path>+<content> of every tier file -----
+# Whitespace-only edits to the schema DDL flip the hash so reindex picks them up.
+# Walks every discovered skill dir and includes each of (0-findings, 1-inflight,
+# 2-core, legacy SKILL.md) that exists. Uses discover_skills so the hash always
+# matches what cmd_reindex would write. Single `find` call across all dirs
+# (passed via xargs) avoids per-dir fork overhead.
+# REMOVE NEXT CYCLE: legacy SKILL.md support
 compute_skills_hash() {
   dh_tmp=$(mktemp -t sc_hash.XXXXXX)
   discover_skills 2>/dev/null > "$dh_tmp"
-  while IFS= read -r d; do
-    f="$d/SKILL.md"
-    if [ -f "$f" ]; then
-      printf "%s\n" "$f"
-      cat "$f"
-      printf "\n"
+  files_tmp=$(mktemp -t sc_files.XXXXXX)
+  : > "$files_tmp"
+  if [ -s "$dh_tmp" ]; then
+    # Single `find` call with every skill dir as a starting point — vastly
+    # cheaper than per-dir `xargs -I {} find {}`. -maxdepth 1 since manifest
+    # files live directly inside the skill dir.
+    # shellcheck disable=SC2046
+    find $(cat "$dh_tmp") -maxdepth 1 -type f \
+      \( -name 2-core.md -o -name 1-inflight.md -o -name 0-findings.md -o -name SKILL.md \) \
+      2>/dev/null | LC_ALL=C sort > "$files_tmp"
+  fi
+  {
+    printf "DDL:%s\n" "$SC_SCHEMA_DDL"
+    cat "$files_tmp"
+    if [ -s "$files_tmp" ]; then
+      xargs cat < "$files_tmp"
     fi
-  done < "$dh_tmp" | shasum -a 256 | awk '{print $1}'
-  rm -f "$dh_tmp"
+  } | shasum -a 256 | awk '{print $1}'
+  rm -f "$dh_tmp" "$files_tmp"
 }
 
 # ----- auto_reindex_if_changed: rebuild silently when skill set drifts -----
-# Cheap when nothing changed (~hash-only) — runs on every non-reindex invocation.
-# Best-effort: never returns non-zero. If the config is bad or nothing is
-# discoverable, we defer to the actual subcommand to surface that state.
+# Fast-path: if index.db exists AND no tier file under any discovered dir is
+# newer than index.db, skip the expensive hash recomputation entirely. This
+# matters because compute_skills_hash reads every tier file's body (78 fixtures
+# in this repo's test suite → ~150ms per call), which is way too much for the
+# golden-metrics tests that fire hundreds of searches.
 auto_reindex_if_changed() {
   [ -f "$SC_PATTERNS" ] || return 0
 
-  # Nothing to index → skip; doctor (or another subcommand) will report it.
+  if [ -f "$SC_INDEX" ]; then
+    # Sanity-check the index file is actually a valid sqlite db with our
+    # schema. A corrupt/garbage file (e.g. plain text mis-stored as index.db)
+    # would otherwise sneak past the mtime fast-path below.
+    if ! sqlite3 "$SC_INDEX" 'SELECT 1 FROM skills LIMIT 1;' >/dev/null 2>&1; then
+      # Fall through to the slow hash-check path so cmd_reindex can self-heal.
+      :
+    else
+      dh_tmp=$(mktemp -t sc_disc_check.XXXXXX)
+      discover_skills 2>/dev/null > "$dh_tmp"
+      if [ ! -s "$dh_tmp" ]; then
+        rm -f "$dh_tmp"
+        return 0
+      fi
+      # Are there any tier files newer than the index? Single `find ... -newer`
+      # call avoids per-file stat in shell.
+      # shellcheck disable=SC2046
+      newer=$(find $(cat "$dh_tmp") -maxdepth 1 -type f \
+        \( -name 2-core.md -o -name 1-inflight.md -o -name 0-findings.md -o -name SKILL.md \) \
+        -newer "$SC_INDEX" 2>/dev/null | head -n 1)
+      # Also detect deletion: indexed distinct skill paths vs current dirs.
+      disc_count=$(wc -l < "$dh_tmp" | tr -d ' ')
+      rm -f "$dh_tmp"
+      idx_count=$(sqlite3 "$SC_INDEX" 'SELECT COUNT(DISTINCT path) FROM skills;' 2>/dev/null || echo 0)
+      if [ -z "$newer" ] && [ "$disc_count" = "$idx_count" ]; then
+        return 0
+      fi
+    fi
+  fi
+
   any=$(discover_skills 2>/dev/null | head -n 1 || true)
   [ -n "$any" ] || return 0
-
   cur=$(compute_skills_hash 2>/dev/null || true)
   [ -n "$cur" ] || return 0
-
   stored=""
   [ -f "$SC_INDEX_HASH" ] && stored=$(cat "$SC_INDEX_HASH" 2>/dev/null || true)
-
   if [ ! -f "$SC_INDEX" ] || [ "$cur" != "$stored" ]; then
     cmd_reindex >&2 || return 0
   fi
@@ -175,8 +262,8 @@ ensure_index() {
 
 # ----- escape_fts_q: sanitize query for FTS5 MATCH -----
 # Tokens are OR'd within a query so partial matches still hit. Convergence
-# noise is suppressed downstream by capping each per-query result to top-K
-# (PER_QUERY_TOPK) before RRF merge — weak matches don't qualify as axis hits.
+# noise is suppressed downstream by capping each per-query result to top-5
+# before RRF merge — weak matches don't qualify as axis hits.
 escape_fts_q() {
   printf "%s" "$1" | awk '
     {
@@ -193,7 +280,38 @@ escape_fts_q() {
   '
 }
 
-# ----- cmd_search: multi-axis RRF search -----
+# ----- build_tier_sql <tier> <fq_e_1> [fq_e_2 ...]: emit SQL for one tier block.
+# Per-query top-K=5 rank rows go into a temp table, then aggregated by RRF.
+# Output via .mode tabs:
+#   path<TAB>name<TAB>dirname<TAB>tier<TAB>description<TAB>score<TAB>axes
+build_tier_sql() {
+  tier="$1"
+  shift
+  printf "DROP TABLE IF EXISTS ranks_%s;\n" "$tier"
+  printf "CREATE TEMP TABLE ranks_%s(path TEXT, rnk INTEGER);\n" "$tier"
+  for fq_e in "$@"; do
+    [ -n "$fq_e" ] || continue
+    printf "INSERT INTO ranks_%s(path, rnk)\n" "$tier"
+    printf "SELECT path, rnk FROM (\n"
+    printf "  SELECT path, ROW_NUMBER() OVER (ORDER BY bm25(skills, 10, 8, 5, 4)) AS rnk\n"
+    printf "  FROM skills WHERE tier = '%s' AND skills MATCH '%s'\n" "$tier" "$fq_e"
+    printf ") WHERE rnk <= 5;\n"
+  done
+  printf ".mode tabs\n"
+  printf "SELECT r.path,\n"
+  printf "       (SELECT name        FROM skills s WHERE s.path = r.path AND s.tier = '%s') AS name,\n" "$tier"
+  printf "       (SELECT dirname     FROM skills s WHERE s.path = r.path AND s.tier = '%s') AS dirname,\n" "$tier"
+  printf "       '%s' AS tier,\n" "$tier"
+  printf "       (SELECT description FROM skills s WHERE s.path = r.path AND s.tier = '%s') AS description,\n" "$tier"
+  printf "       SUM(1.0 / (10.0 + r.rnk)) AS score,\n"
+  printf "       COUNT(*) AS axes\n"
+  printf "FROM ranks_%s r\n" "$tier"
+  printf "GROUP BY r.path\n"
+  printf "ORDER BY score DESC, axes DESC, name ASC\n"
+  printf "LIMIT %s;\n" "$LIMIT"
+}
+
+# ----- cmd_search: multi-axis RRF search, three tier blocks -----
 cmd_search() {
   if [ "$#" -lt 1 ]; then
     err "search requires at least one query string"
@@ -203,13 +321,13 @@ cmd_search() {
     warn "fewer than 3 queries supplied ($# given); recommended: pass literal + synonym + intent axes"
   fi
 
-  limit=20
+  LIMIT=20
   format=text
   # Parse leading flags
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --limit)   limit="${2:?--limit needs value}"; shift 2 ;;
-      --limit=*) limit="${1#--limit=}"; shift ;;
+      --limit)   LIMIT="${2:?--limit needs value}"; shift 2 ;;
+      --limit=*) LIMIT="${1#--limit=}"; shift ;;
       --format)   format="${2:?--format needs value}"; shift 2 ;;
       --format=*) format="${1#--format=}"; shift ;;
       --) shift; break ;;
@@ -229,54 +347,62 @@ cmd_search() {
   # Stash queries for debugging
   mkdir -p "$SC_SEARCH_DIR"
   : > "$SC_LAST_Q"
-  i=0
   for q in "$@"; do
-    i=$((i + 1))
     printf "%s\n" "$q" >> "$SC_LAST_Q"
   done
 
-  # Build a temp SQL script. For each query: insert (path, rnk) rows into the temp
-  # ranks table. Then final RRF aggregation query.
+  # Pre-escape every query once. Stash newline-separated for later replay
+  # into the three tier-block SQL builders.
+  fq_list_file=$(mktemp -t sc_fq.XXXXXX)
+  for q in "$@"; do
+    fq=$(escape_fts_q "$q")
+    [ -z "$fq" ] && continue
+    fq_e=$(printf "%s" "$fq" | sql_esc)
+    printf "%s\n" "$fq_e" >> "$fq_list_file"
+  done
+
   sql_file="$(mktemp -t sc_search.XXXXXX)"
   # shellcheck disable=SC2064
-  trap "rm -f \"$sql_file\"" EXIT INT TERM
+  trap "rm -f \"$sql_file\" \"$fq_list_file\"" EXIT INT TERM
 
-  {
-    printf "CREATE TEMP TABLE ranks(path TEXT, rnk INTEGER);\n"
-    for q in "$@"; do
-      fq=$(escape_fts_q "$q")
-      [ -z "$fq" ] && continue
-      fq_e=$(printf "%s" "$fq" | sql_esc)
-      # Cap each per-query result to top-K=5 so weak matches don't qualify
-      # as axis hits (tuned for ~30-100 skill corpora).
-      printf "INSERT INTO ranks(path, rnk)\n"
-      printf "SELECT path, rnk FROM (\n"
-      printf "  SELECT path, ROW_NUMBER() OVER (ORDER BY bm25(skills, 10, 8, 5, 4)) AS rnk\n"
-      printf "  FROM skills WHERE skills MATCH '%s'\n" "$fq_e"
-      printf ") WHERE rnk <= 5;\n"
-    done
-    printf ".mode tabs\n"
-    printf "SELECT r.path,\n"
-    printf "       (SELECT name        FROM skills s WHERE s.path = r.path) AS name,\n"
-    printf "       (SELECT dirname     FROM skills s WHERE s.path = r.path) AS dirname,\n"
-    printf "       (SELECT description FROM skills s WHERE s.path = r.path) AS description,\n"
-    printf "       SUM(1.0 / (10.0 + r.rnk)) AS score,\n"
-    printf "       COUNT(*) AS axes\n"
-    printf "FROM ranks r\n"
-    printf "GROUP BY r.path\n"
-    printf "ORDER BY score DESC, axes DESC, name ASC\n"
-    printf "LIMIT %s;\n" "$limit"
-  } > "$sql_file"
+  # Build positional args from the per-query escaped-list file.
+  qargs=""
+  while IFS= read -r ln; do
+    esc=$(printf "%s" "$ln" | sed "s/'/'\\\\''/g")
+    qargs="$qargs '$esc'"
+  done < "$fq_list_file"
 
-  results=$(sqlite3 "$SC_INDEX" < "$sql_file" 2>/dev/null) || {
+  # Single sqlite3 invocation for all three tiers — process startup is the
+  # dominant cost when many searches run back to back (Section 7 / golden
+  # metrics). Each tier emits rows in the same 7-column tab format; the SQL
+  # for each tier finishes with its own SELECT, so the streams are appended.
+  # We prepend a fixed sentinel row at the start of each block so we can
+  # split the output in shell afterwards.
+  : > "$sql_file"
+  for tier in core inflight findings; do
+    eval "build_tier_sql \"$tier\" $qargs" >> "$sql_file"
+  done
+  combined=$(sqlite3 "$SC_INDEX" < "$sql_file" 2>/dev/null) || {
     err "sqlite query failed"
-    rm -f "$sql_file"
+    rm -f "$sql_file" "$fq_list_file"
     return 3
   }
-  rm -f "$sql_file"
+  rm -f "$sql_file" "$fq_list_file"
   trap - EXIT INT TERM
 
-  if [ -z "$results" ]; then
+  # Split combined output into the three per-tier blocks by inspecting the
+  # tier column (field #4). Rows are pre-grouped because each tier's SELECT
+  # ran in sequence; we just partition by tier value.
+  results_core=$(printf "%s\n" "$combined"     | awk -F'\t' 'NF >= 7 && $4 == "core"')
+  results_inflight=$(printf "%s\n" "$combined" | awk -F'\t' 'NF >= 7 && $4 == "inflight"')
+  results_findings=$(printf "%s\n" "$combined" | awk -F'\t' 'NF >= 7 && $4 == "findings"')
+
+  any_hit=0
+  [ -n "$results_core" ]     && any_hit=1
+  [ -n "$results_inflight" ] && any_hit=1
+  [ -n "$results_findings" ] && any_hit=1
+
+  if [ "$any_hit" -eq 0 ]; then
     case "$format" in
       json) printf '{"results":[]}\n' ;;
       tsv)  : ;;
@@ -285,54 +411,93 @@ cmd_search() {
     return 1
   fi
 
+  # Compute the "tiers" badge per path (which tiers across all blocks hit this path).
+  all_blocks_tmp=$(mktemp -t sc_all.XXXXXX)
+  {
+    [ -n "$results_core" ]     && printf "%s\n" "$results_core"
+    [ -n "$results_inflight" ] && printf "%s\n" "$results_inflight"
+    [ -n "$results_findings" ] && printf "%s\n" "$results_findings"
+  } > "$all_blocks_tmp"
+  tiers_map_file=$(mktemp -t sc_tiers.XXXXXX)
+  awk -F'\t' '
+    NF >= 7 {
+      key = $1
+      seen[key, $4] = 1
+      paths[key] = 1
+    }
+    END {
+      n = split("core inflight findings", order, " ")
+      for (p in paths) {
+        out = ""
+        for (i = 1; i <= n; i++) {
+          t = order[i]
+          if ((p, t) in seen) {
+            if (out == "") out = t; else out = out "," t
+          }
+        }
+        printf "%s\t%s\n", p, out
+      }
+    }
+  ' "$all_blocks_tmp" > "$tiers_map_file"
+  rm -f "$all_blocks_tmp"
+
+  badge_for_path() {
+    awk -F'\t' -v p="$1" '$1 == p { print $2; exit }' "$tiers_map_file"
+  }
+
   case "$format" in
     tsv)
-      # Columns: path\tname\tdirname\tdescription\tscore\taxes
-      printf "%s\n" "$results"
+      # Schema: path\tname\tdirname\ttier\tdescription\tscore\taxes\ttiers
+      for block in "$results_core" "$results_inflight" "$results_findings"; do
+        [ -n "$block" ] || continue
+        printf "%s\n" "$block" | while IFS=$(printf '\t') read path name dirname tier description score axes; do
+          [ -n "$path" ] || continue
+          badge=$(badge_for_path "$path")
+          printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$path" "$name" "$dirname" "$tier" "$description" "$score" "$axes" "$badge"
+        done
+      done
       ;;
     json)
-      # Hand-rolled JSON (no jq). One object per row.
       printf '{"results":['
-      first=1
-      printf "%s\n" "$results" | while IFS=$(printf '\t') read path name dirname description score axes; do
-        [ -n "$path" ] || continue
-        je() { printf "%s" "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
-        if [ "$first" -eq 1 ]; then first=0; else printf ","; fi
-        printf '{"path":"%s","name":"%s","dirname":"%s","description":"%s","score":%s,"axes":%s}' \
-          "$(je "$path")" "$(je "$name")" "$(je "$dirname")" "$(je "$description")" \
-          "$score" "$axes"
+      first_file=$(mktemp -t sc_first.XXXXXX)
+      printf "1" > "$first_file"
+      for block in "$results_core" "$results_inflight" "$results_findings"; do
+        [ -n "$block" ] || continue
+        printf "%s\n" "$block" | while IFS=$(printf '\t') read path name dirname tier description score axes; do
+          [ -n "$path" ] || continue
+          je() { printf "%s" "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+          first=$(cat "$first_file")
+          if [ "$first" = "1" ]; then printf "0" > "$first_file"; else printf ","; fi
+          badge=$(badge_for_path "$path")
+          printf '{"path":"%s","name":"%s","dirname":"%s","tier":"%s","description":"%s","score":%s,"axes":%s,"tiers":"%s"}' \
+            "$(je "$path")" "$(je "$name")" "$(je "$dirname")" "$(je "$tier")" "$(je "$description")" \
+            "$score" "$axes" "$(je "$badge")"
+        done
       done
+      rm -f "$first_file"
       printf ']}\n'
       ;;
     text)
-      # Split into convergence (axes >= 2) vs single-axis.
-      conv=$(printf "%s\n" "$results" | awk -F'\t' '$6 >= 2')
-      single=$(printf "%s\n" "$results" | awk -F'\t' '$6 < 2')
-
-      printf "## Convergence (matched 2+ axes — strongest signal)\n"
-      if [ -z "$conv" ]; then
-        printf "  (none)\n"
-      else
-        printf "%s\n" "$conv" | awk -F'\t' '{
-          desc = $4
+      # Three blocks in fixed order. Empty blocks omitted.
+      need_sep=0
+      emit_block() {
+        header="$1"; data="$2"
+        [ -n "$data" ] || return 0
+        if [ "$need_sep" -eq 1 ]; then printf "\n"; fi
+        printf "%s\n" "$header"
+        printf "%s\n" "$data" | awk -F'\t' '{
+          desc = $5
           if (length(desc) > 70) desc = substr(desc, 1, 67) "..."
-          printf "  %-22s axes=%s score=%.4f  %s\n           → %s\n", $2, $6, $5, desc, $1
+          printf "  %-22s axes=%s score=%.4f  %s\n           → %s\n", $2, $7, $6, desc, $1
         }'
-      fi
-
-      printf "\n## Single-axis hits\n"
-      if [ -z "$single" ]; then
-        printf "  (none)\n"
-      else
-        printf "%s\n" "$single" | awk -F'\t' '{
-          desc = $4
-          if (length(desc) > 70) desc = substr(desc, 1, 67) "..."
-          printf "  %-22s axes=%s score=%.4f  %s\n           → %s\n", $2, $6, $5, desc, $1
-        }'
-      fi
-      printf "\n(→ shows the full path to SKILL.md — open it directly to use the skill)\n"
+        need_sep=1
+      }
+      emit_block "## Core"      "$results_core"
+      emit_block "## In-flight" "$results_inflight"
+      emit_block "## Findings"  "$results_findings"
       ;;
   esac
+  rm -f "$tiers_map_file"
   return 0
 }
 
@@ -393,9 +558,6 @@ EOF
   fi
 
   printf "checking %s ...\n" "$SC_PATTERNS"
-  # Dedup roots and check existence. Materialize parse_patterns output to a
-  # tmpfile so the `while read` loop runs in THIS shell (not a subshell from a
-  # pipe) — otherwise `rc=2` assignments are scoped to the subshell and lost.
   seen=$(mktemp -t sc_seen.XXXXXX)
   pat_lines=$(mktemp -t sc_pats.XXXXXX)
   : > "$seen"
@@ -421,7 +583,7 @@ EOF
   printf "\nindex: %s\n" "$SC_INDEX"
   if [ -f "$SC_INDEX" ]; then
     cnt=$(sqlite3 "$SC_INDEX" 'SELECT COUNT(*) FROM skills;' 2>/dev/null || echo "?")
-    printf "  %s skill(s) indexed\n" "$cnt"
+    printf "  %s row(s) indexed (one per tier file)\n" "$cnt"
   else
     printf "  (not built — run: action reindex)\n"
   fi
@@ -451,9 +613,6 @@ main() {
     return 2
   fi
 
-  # Auto-reindex when the indexed skill set changed. Skipped for help (no work
-  # needed) and reindex (about to rebuild anyway). Best-effort — failures are
-  # non-fatal so the subcommand can still surface a real diagnostic.
   case "$1" in
     -h|--help|help|reindex) ;;
     *) auto_reindex_if_changed ;;
@@ -471,10 +630,8 @@ main() {
     doctor)
       shift; cmd_doctor "$@" ;;
     --*)
-      # bare flags belong to search
       cmd_search "$@" ;;
     *)
-      # Bare positional → treat as search query
       cmd_search "$@" ;;
   esac
 }

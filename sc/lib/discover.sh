@@ -54,6 +54,9 @@ sc_parse_patterns() {
 }
 
 # ----- discover_skills: emit absolute paths to skill DIRS (deduped, sorted) -----
+# A skill dir contains EITHER 2-core.md (tiered format, preferred) OR SKILL.md
+# (legacy single-file format). When both are present the dir is emitted once.
+# REMOVE NEXT CYCLE: legacy SKILL.md support
 sc_discover_skills() {
   tmp_raw=$(mktemp -t sc_disc.XXXXXX)
   : > "$tmp_raw"
@@ -67,19 +70,19 @@ sc_discover_skills() {
     case "$pat" in
       re:*)
         regex="${pat#re:}"
-        find "$root_e" -type f -name SKILL.md 2>/dev/null | while read p; do
+        find "$root_e" -type f \( -name 2-core.md -o -name SKILL.md \) 2>/dev/null | while read p; do
           d=$(dirname "$p")
           b=$(basename "$d")
           if printf "%s\n" "$b" | grep -E -q -- "$regex"; then printf "%s\n" "$d"; fi
         done
         ;;
       "*")
-        find "$root_e" -type f -name SKILL.md 2>/dev/null | while read p; do
-          printf "%s\n" "$(dirname "$p")"
-        done
+        # Fast path: awk strips the trailing /<filename> with no per-file fork.
+        find "$root_e" -type f \( -name 2-core.md -o -name SKILL.md \) 2>/dev/null \
+          | awk '{ sub(/\/[^\/]+$/, ""); print }'
         ;;
       *)
-        find "$root_e" -type f -name SKILL.md 2>/dev/null | while read p; do
+        find "$root_e" -type f \( -name 2-core.md -o -name SKILL.md \) 2>/dev/null | while read p; do
           d=$(dirname "$p")
           b=$(basename "$d")
           # shellcheck disable=SC2254
@@ -92,6 +95,17 @@ sc_discover_skills() {
   done >> "$tmp_raw"
   sort -u "$tmp_raw"
   rm -f "$tmp_raw"
+}
+
+# ----- manifest_file <skill-dir>: emit path to the manifest file in priority -----
+# Preferred: 2-core.md. Legacy: SKILL.md. Empty output if neither exists.
+# REMOVE NEXT CYCLE: legacy SKILL.md support
+sc_manifest_file() {
+  if [ -f "$1/2-core.md" ]; then
+    printf "%s\n" "$1/2-core.md"
+  elif [ -f "$1/SKILL.md" ]; then
+    printf "%s\n" "$1/SKILL.md"
+  fi
 }
 
 # ----- fm_field <key> <path>: emit frontmatter value (one line, trimmed, unquoted) -----

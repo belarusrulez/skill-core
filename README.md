@@ -1,6 +1,8 @@
 # skill-core
 
-**One skill to rule them all.** (Plus a few helpers, working in service of one idea.) `skill-core` registers a small set of meta-skills shipped under `sc/` — `sc:search`, `sc:list`, `sc:crud` today; the installer picks up whatever's there — with your agent. Every other `SKILL.md` stays as a plain file in your filesystem, and any agent that reads SKILL.md (Claude Code, Cursor, anything else) can use them. No daemon, no reindex, no doctor command.
+**One skill to rule them all.** (Plus a few helpers, working in service of one idea.) `skill-core` registers a small set of meta-skills shipped under `sc/` — `sc:search`, `sc:list`, `sc:crud`, `sc:up-skill` today; the installer picks up whatever's there — with your agent. Every other skill stays as a plain manifest in your filesystem (`2-core.md`, or legacy `SKILL.md`) — and any agent that reads markdown skills (Claude Code, Cursor, anything else) can use them. No daemon, no reindex, no doctor command.
+
+Skills use a three-tier directory format: **`2-core.md`** (the manifest — frontmatter + canonical procedure), **`1-inflight.md`** *(optional — hypotheses being refined)*, **`0-findings.md`** *(optional, append-only — raw observations, no temporal ordering)*. Each tier is indexed and ranked independently by `sc:search`; legacy single-file `SKILL.md` keeps working unchanged.
 
 > ![asciinema demo — sc:search finding a SKILL.md in <2 sec](./docs/demo.gif)
 > *Add a file, findable. Delete a file, gone.*
@@ -13,7 +15,8 @@ You have skills / prompts / extensions scattered across folders. Half of them yo
 
 - **`sc:search`** — *ranked fuzzy retrieval.* A multi-axis search that finds the right `SKILL.md` for what the user is trying to do, across every repo you've pointed it at. *"I need a skill for X."*
 - **`sc:list`** — *flat catalog.* A complete, deterministic inventory of every registered skill — the catalog view; `sc:search` is the ranked view. *"What do I even have?"*
-- **`sc:crud`** — *managing the skills themselves.* A procedural skill for creating, updating, deleting, and importing other skills.
+- **`sc:crud`** — *managing the skills themselves.* A procedural skill for creating, updating, deleting, importing, and **promoting/demoting between tiers** (findings → inflight → core, or the reverse).
+- **`sc:up-skill`** — *learn from this session.* Reflects on the agent's own active context — what you asked for, what tools were used, what novel recipes emerged — then proposes either a new skill or an update to an existing one. Pairs with the optional `Stop` hook (see INSTALL.md) that nudges once per session after substantial activity, so you get the prompt before `/clear` wipes context.
 
 ## Why this exists
 
@@ -27,7 +30,7 @@ The search is intentionally simple. The user describes their task in one vocabul
 
 Paste this into a fresh agent session:
 
-> Bootstrap skill-core on this machine: ask the user where to clone `git@github.com:belarusrulez/skill-core.git` (suggest the directory where the LLM started as the default), then execute the steps under "Bootstrap on a fresh machine" in INSTALL.md in order. In step 5 you register every SKILL.md found under `$REPO/sc/` with your harness — discover them with `find "$REPO/sc" -mindepth 2 -maxdepth 2 -name SKILL.md`, then register each one the same way your harness expects (you know how). In step 8 you install the task-intake global rule into the harness's global rules file. After step 7, confirm which skills got registered (list them by frontmatter `name:`); after step 8, confirm the task-intake rule is in place. Do not commit anything.
+> Bootstrap skill-core on this machine: ask the user where to clone `git@github.com:belarusrulez/skill-core.git` (suggest the directory where the LLM started as the default), then execute the steps under "Bootstrap on a fresh machine" in INSTALL.md in order. In step 5 you register every skill manifest found under `$REPO/sc/` with your harness — discover them with `find "$REPO/sc" -mindepth 2 -maxdepth 2 \( -name 2-core.md -o -name SKILL.md \)`, then register each one the same way your harness expects (you know how). In step 8 you run `sh "$REPO/install/install-claude-md.sh"` (it diffs, prompts, and backs up — re-running is idempotent). After step 7, confirm which skills got registered (list them by frontmatter `name:`); after step 8, confirm the task-intake rule is in place. Do not commit anything.
 
 See [INSTALL.md](INSTALL.md) for the annotated walkthrough with rationale, the full layout diagram, and notes on each step.
 
@@ -35,7 +38,7 @@ See [INSTALL.md](INSTALL.md) for the annotated walkthrough with rationale, the f
 
 Paste this into an agent session:
 
-> Uninstall skill-core on this machine: unregister every skill the installer added from `$REPO/sc/` — discover them the same way the installer did (`find "$REPO/sc" -mindepth 2 -maxdepth 2 -name SKILL.md`), then remove each via your harness's mechanism. Then remove the runtime tree: `rm -rf ~/.sc/`. The cloned source repo is left alone — ask me whether to delete it too before doing so. Source repos listed in `~/.sc/repos.patterns` are not touched at any point; only the runtime state and the harness entries go away.
+> Uninstall skill-core on this machine: unregister every skill the installer added from `$REPO/sc/` — discover them the same way the installer did (`find "$REPO/sc" -mindepth 2 -maxdepth 2 \( -name 2-core.md -o -name SKILL.md \)`), then remove each via your harness's mechanism. Then remove the runtime tree: `rm -rf ~/.sc/`. The cloned source repo is left alone — ask me whether to delete it too before doing so. Source repos listed in `~/.sc/repos.patterns` are not touched at any point; only the runtime state and the harness entries go away.
 
 ## Day-to-day usage
 

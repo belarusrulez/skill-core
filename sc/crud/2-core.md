@@ -15,12 +15,44 @@ disable-model-invocation: true
 ```sh
 sh ~/.sc/crud/action help
 # collision-check <dirname>     exit 0=ok, 1=collision (prints colliding paths)
-# scaffold <target-dir>         write SKILL.md + executable action stub
+# scaffold <target-dir>         write 2-core.md + 0-findings.md + executable action stub
 # validate <skill-dir>          check structure; exit 0=ok, 1=issues
+# promote <dir> <from> <to>     forward only: 0→1, 1→2, 0→2
+# demote  <dir> <from> <to>     backward only: 2→1, 1→0, 2→0 (hard-refuses if it
+#                               would leave 2-core.md without a manifest body)
 # trash <source-dir>            soft-delete to ~/.sc/trash/; prints trash path
 # restore <trash-entry>         move back to orig_path from meta JSON
-# import-preview <root>         emit TSV: path<TAB>name<TAB>description<TAB>issues
+# import-preview <root>         emit TSV: path<TAB>name<TAB>description<TAB>issues<TAB>format
 ```
+
+## Three-tier directory format
+
+A skill is a directory containing up to three Markdown files plus an optional `action` script:
+
+- **`2-core.md`** — the manifest. Frontmatter (`name`, `description`, `user_invocable`) lives here. The body is the canonical procedure.
+- **`1-inflight.md`** *(optional)* — hypotheses being tried / refined that haven't earned a place in the canonical body yet.
+- **`0-findings.md`** *(optional, append-only)* — raw observations the agent has accumulated. No temporal ordering — future tooling must not rely on time headers.
+
+Legacy single-file `SKILL.md` is still accepted for back-compat. New scaffolds always produce `2-core.md` + `0-findings.md`.
+
+## Promote / demote
+
+`promote` moves the body of a tier file forward (toward 2-core). `demote` moves it backward (toward findings). Frontmatter never moves. Both operations leave behind a `<!-- promoted/demoted from <tier> at <ISO-ts> -->` marker on the destination so the move is traceable.
+
+```sh
+sh ~/.sc/crud/action promote <skill-dir> 0-findings 1-inflight   # findings → inflight
+sh ~/.sc/crud/action promote <skill-dir> 1-inflight 2-core       # inflight → core
+sh ~/.sc/crud/action promote <skill-dir> 0-findings 2-core       # skip the middle tier
+
+sh ~/.sc/crud/action demote  <skill-dir> 2-core 1-inflight       # core → inflight
+sh ~/.sc/crud/action demote  <skill-dir> 1-inflight 0-findings   # inflight → findings
+sh ~/.sc/crud/action demote  <skill-dir> 2-core 0-findings       # skip the middle tier
+```
+
+Refusals (exit 2):
+- backward direction passed to `promote`, or forward direction passed to `demote` (they're directional aliases for clarity).
+- source tier missing or empty.
+- demote FROM `2-core.md` that would leave the manifest without a body. Either preserve a stub or `sh ~/.sc/crud/action trash <skill-dir>` to remove the whole skill.
 
 ## Integrity rule — ALWAYS validate after create or update
 
@@ -30,7 +62,7 @@ After **every** Step 4 (Update) and Step 5 (Create), and after a Step 7 (Import)
 sh ~/.sc/crud/action validate <skill-dir>
 ```
 
-It checks: SKILL.md exists, has a frontmatter block, `name` and `description` fields are non-empty, and any `action` / `*.sh` files are executable. If validate exits non-zero, fix the issues it reports **before** confirming the create/update to the user. A skill that fails validate is broken for downstream consumers (`sc:search` indexing, `sc:list` enumeration, agents reading the SKILL.md).
+It checks: a manifest (`2-core.md` preferred, legacy `SKILL.md` accepted) exists, has a frontmatter block, `name` and `description` fields are non-empty, and any `action` / `*.sh` files are executable. It also warns (without failing) if neither `0-findings.md` nor `1-inflight.md` is present — a curation prompt, not a blocker. If validate exits non-zero, fix the issues it reports **before** confirming the create/update to the user. A skill that fails validate is broken for downstream consumers (`sc:search` indexing, `sc:list` enumeration, agents reading the manifest).
 
 ## Triggers
 
@@ -75,7 +107,7 @@ If Step 2 found nothing worth proposing, **don't bother asking** — confirm the
 
 ### Step 4 — Update an existing skill
 
-1. `Read` the skill's `SKILL.md`.
+1. `Read` the skill's manifest (`2-core.md`, or legacy `SKILL.md`).
 2. Discuss the change with the user if needed. Otherwise apply directly.
 3. Use `Edit` to make targeted changes. Preserve the existing frontmatter `name:` exactly — never rename via update; the user must rename the directory if they want a different `name:` (see "Rename" below).
 4. If the change affects the `description:` field, front-load it with trigger phrases users would type when looking for the skill.
@@ -107,7 +139,7 @@ If Step 2 found nothing worth proposing, **don't bother asking** — confirm the
    ```sh
    sh ~/.sc/crud/action scaffold <target-dir>
    ```
-   Writes a `SKILL.md` template (with the derived name pre-filled) and an executable `action` stub. Edit both to replace TODOs:
+   Writes `2-core.md` + `0-findings.md` (template with the derived name pre-filled) and an executable `action` stub. Edit them to replace TODOs:
    - Replace the frontmatter `description:` with one trigger-style sentence; front-load the synonyms users will type.
    - Replace the body with the actual procedure.
    - If the skill is procedural-only and needs no helper, delete the `action` stub.
@@ -150,11 +182,11 @@ sh ~/.sc/search/action reindex --full
 
 ### Step 7 — Import / register existing skills
 
-Use when the user points at a directory that already contains one or more `SKILL.md` files but isn't yet discoverable by `sc:search`. Trigger phrases: "import these skills", "register this folder", "add this skills repo", "figure out what skills are in `<dir>` and register them".
+Use when the user points at a directory that already contains one or more skill manifests (`2-core.md` or legacy `SKILL.md`) but isn't yet discoverable by `sc:search`. Trigger phrases: "import these skills", "register this folder", "add this skills repo", "figure out what skills are in `<dir>` and register them".
 
-> **Terminology note:** "Register" here means register the *source root* with `sc:search`'s discovery config (`~/.sc/repos.patterns`) and refresh the FTS5 index. It does NOT install the skill into the agent harness — `sc:search`, `sc:crud`, and `sc:list` are the bootstrap harness entries skill-core itself adds; everything else stays path-based and is consumed by reading the SKILL.md at its full path.
+> **Terminology note:** "Register" here means register the *source root* with `sc:search`'s discovery config (`~/.sc/repos.patterns`) and refresh the FTS5 index. It does NOT install the skill into the agent harness — `sc:search`, `sc:crud`, and `sc:list` are the bootstrap harness entries skill-core itself adds; everything else stays path-based and is consumed by reading the manifest at its full path.
 
-1. **Resolve the source root.** Use the absolute path the user supplied. If they pointed at a single skill dir (one containing `SKILL.md`), use its parent as the root.
+1. **Resolve the source root.** Use the absolute path the user supplied. If they pointed at a single skill dir (one containing `2-core.md` or legacy `SKILL.md`), use its parent as the root.
 
 2. **Check whether the root is already covered.** Read `~/.sc/repos.patterns`. If any existing `<abs-root>` line equals the target root — or is an ancestor of it — the root is already registered. Skip to step 5.
 
@@ -174,14 +206,14 @@ Use when the user points at a directory that already contains one or more `SKILL
    ```sh
    sh ~/.sc/crud/action import-preview <abs-root>
    ```
-   Emits TSV: `path<TAB>name<TAB>description<TAB>issues` per discovered SKILL.md. The `issues` column flags `missing-name`, `missing-description`, or `no-frontmatter` so you can surface broken skills to the user before they're indexed.
+   Emits TSV: `path<TAB>name<TAB>description<TAB>issues<TAB>format` per discovered skill dir. The `issues` column flags `missing-name`, `missing-description`, or `no-frontmatter`; the `format` column is `tiered` (has `2-core.md`) or `legacy` (only `SKILL.md`).
 
 6. **Reindex:**
    ```sh
    sh ~/.sc/search/action reindex --full
    ```
 
-7. **Confirm to the user.** Report how many SKILL.md files were discovered under the root and list their derived names, e.g.:
+7. **Confirm to the user.** Report how many skill manifests were discovered under the root and list their derived names, e.g.:
    > Imported 5 skills under `<root>`: `s:audit`, `s:commit`, `s:diagram`, `s:servers`, `s:team`.
 
    If the root was already covered in step 2, say so explicitly: "Root already registered; reindexed and `<N>` skills are discoverable."
@@ -193,7 +225,7 @@ A rename = move the directory + update the frontmatter `name:` + validate:
 ```sh
 mv "<source>/<old-dirname>" "<source>/<new-dirname>"
 ```
-Then `Edit` `<source>/<new-dirname>/SKILL.md` to update the `name:` field (apply the derivation rule below), run `validate`, then reindex.
+Then `Edit` `<source>/<new-dirname>/2-core.md` (or legacy `SKILL.md`) to update the `name:` field (apply the derivation rule below), run `validate`, then reindex.
 
 ### Restore from trash
 
@@ -219,7 +251,7 @@ The frontmatter `name:` is the directory basename with **only the first `-` repl
 | `alpha-beta-gamma` | `alpha:beta-gamma`                    |
 | `noskill`          | `noskill` (no dash → unchanged)       |
 
-Note: this convention covers the **flat** layout (`<repo>/skills/<dirname>/SKILL.md`). Some repos use a **nested** namespace layout (e.g. skill-core puts `sc:list` at `sc/list/` rather than `sc/sc-list/`); in that case the author picks `name:` directly and `validate` doesn't second-guess it.
+Note: this convention covers the **flat** layout (`<repo>/skills/<dirname>/2-core.md`). Some repos use a **nested** namespace layout (e.g. skill-core puts `sc:list` at `sc/list/` rather than `sc/sc-list/`); in that case the author picks `name:` directly and `validate` doesn't second-guess it.
 
 ## Always after a mutation
 

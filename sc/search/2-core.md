@@ -16,7 +16,7 @@ When invoking `sc:search`, **always pass three positional query strings**, each 
 2. **synonym / jargon** — domain-specific terms for the same concept
 3. **intent / goal** — what the user is trying to *accomplish*, phrased differently
 
-The script merges the three rankings via **Reciprocal Rank Fusion (RRF, k=10)** with each per-query result capped at top-5 before fusion. Skills that match 2+ axes are grouped in a **Convergence** section — that's the strongest signal and where the right answer almost always lives. Skills matching only one axis appear under **Single-axis hits**.
+The script merges the three rankings via **Reciprocal Rank Fusion (RRF, k=10)** with each per-query result capped at top-5 before fusion. Each tier (Core / In-flight / Findings) is ranked independently — there's no cross-tier sort. Within each block, results are ordered by RRF score; the `axes=N` column shows how many of your three queries the skill matched (2+ = strong signal; treat single-axis hits as weaker but still worth scanning).
 
 If you call the action with fewer than 3 queries, you'll get a `WARN:` on stderr and weaker results. Don't do that.
 
@@ -43,9 +43,27 @@ sh ~/.sc/search/action doctor           # validate config
 sh ~/.sc/search/action doctor --write-sample   # seed a starter ~/.sc/repos.patterns
 ```
 
-`--format`: `text` (default — two sections: Convergence + Single-axis, with a `→ <full path>` line under each hit), `tsv` (one row per hit: `path<TAB>name<TAB>dirname<TAB>description<TAB>score<TAB>axes`), or `json`.
+`--format`: `text` (default — three structural blocks in fixed order: `## Core`, `## In-flight`, `## Findings`, each with `<name>  axes=N score=F.FFFF  <description>` and a `→ <full path>` line under each hit), `tsv` (one row per hit per tier: `path<TAB>name<TAB>dirname<TAB>tier<TAB>description<TAB>score<TAB>axes<TAB>tiers`), or `json` (flat array of the same fields).
 
-`--limit`: cap on returned rows (default 20).
+`--limit`: cap on returned rows per tier block (default 20).
+
+### When and how often to search
+
+`sc:search` is a normal tool, not a ritual. Run it at task start AND on-the-fly whenever a new question surfaces mid-task:
+
+- **At task intake:** for each aspect of the task, run one 3-axis search (literal / synonym / intent). Don't pre-batch — one search per aspect.
+- **On-the-fly:** the moment a sub-question appears ("now I need to validate a JWT — do we have a skill for that?"), run a fresh 3-axis search. A relevant skill found at minute 20 saves more time than the search costs.
+- **Per aspect, not per rephrasing:** a 3-axis call is ONE search, not three. Don't multiply: 3 aspects ≠ "must run 3 searches" if one well-chosen search covers them.
+
+### How to read tiered output
+
+The three blocks are **structural, not priority** — they reflect where the matching text lives in the skill (canonical procedure / hypothesis-in-flight / raw observation), not which is better.
+
+- **`## Core`** — match came from `2-core.md`, the manifest body. The skill has committed to this language.
+- **`## In-flight`** — match came from `1-inflight.md`, a hypothesis the skill is still refining. Treat as "this skill is *exploring* something in your area" — not lower trust, just less settled.
+- **`## Findings`** — match came from `0-findings.md`, raw append-only observations. **Findings are NOT lower trust** than Core; they're often where the freshest, most specific knowledge lives. A Findings-only hit means the skill hasn't promoted this observation into its canonical procedure yet — read it anyway.
+
+**Complexity heuristic.** If a single query produces hits across two or three blocks, the topic likely has more depth than a one-tier match would suggest — open more candidates. If only Core hits, the topic is well-bounded.
 
 ## How skills are used (CRITICAL)
 
@@ -53,8 +71,8 @@ sh ~/.sc/search/action doctor --write-sample   # seed a starter ~/.sc/repos.patt
 
 The workflow:
 1. Run `sc:search` with 3 queries.
-2. Pick the top hit from Convergence (or the top Single-axis if Convergence is empty).
-3. **Read the `SKILL.md` at the full path shown after `→`** (`<path>/SKILL.md`) and **immediately start following its instructions** to complete the user's task.
+2. Pick the top hit from `## Core` (or the top hit from `## In-flight` / `## Findings` if Core is empty for that query).
+3. **Read the manifest at the full path shown after `→`** (`<path>/2-core.md` — or legacy `<path>/SKILL.md` if the skill hasn't been migrated yet) and **immediately start following its instructions** to complete the user's task.
 4. If, after reading, that skill is clearly not the right fit for the user's intent, fall back to the next-ranked hit and repeat — **up to 3 candidates total**. Only if all 3 are wrong, tell the user and ask how to proceed.
 
 There is no slash-command activation, no `/<skill-name>` invocation. The path IS the skill.
@@ -79,14 +97,14 @@ sh ~/.sc/search/action "commit message" "git commit author" "save changes descri
 Output:
 
 ```
-## Convergence (matched 2+ axes — strongest signal)
+## Core
   s:commit               axes=3 score=0.2727  Review all changes, generate commit message, …
            → /Users/me/Projects/my-skills/s-commit
   s:audit                axes=2 score=0.1548  Audit all plans, project docs, Mermaid …
            → /Users/me/Projects/my-skills/s-audit
 ```
 
-Then: `Read /Users/me/Projects/my-skills/s-commit/SKILL.md` and follow its instructions.
+Then: `Read /Users/me/Projects/my-skills/s-commit/2-core.md` and follow its instructions. If `## In-flight` or `## Findings` blocks are also present for the same skill, read those too — they carry hypotheses and raw observations the manifest hasn't promoted yet.
 
 ## Exit codes
 
